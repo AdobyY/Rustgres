@@ -275,3 +275,19 @@ async fn the_catalog_is_served_and_ddl_is_flagged() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn statements_are_explained() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let explain = async |statement: &str| {
+            let body = json!({ "connectionId": id, "statement": statement, "analyze": true });
+            app.post("/api/tabs/t/explain", body).await
+        };
+        assert!(
+            explain("select 1").await.ok().json()["plan"].as_str().unwrap().starts_with("Result")
+        );
+        assert_eq!(explain("select nope").await.status, 422);
+    })
+    .await;
+}

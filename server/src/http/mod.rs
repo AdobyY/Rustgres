@@ -38,6 +38,7 @@ pub fn router(state: AppState) -> Router {
         .route("/tabs/{id}", put(tabs::save).delete(tabs::delete))
         .route("/tabs/{id}/run", post(tabs::run))
         .route("/split", post(tabs::split))
+        .route("/tabs/{id}/explain", post(tabs::explain))
         .route("/tabs/{id}/table", post(tabs::table))
         .route("/tabs/{id}/edits/preview", post(tabs::preview_edits))
         .route("/tabs/{id}/edits/apply", post(tabs::apply_edits))

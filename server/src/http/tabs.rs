@@ -214,6 +214,25 @@ pub async fn apply_edits(
     Ok((status, Json(body)).into_response())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Explain {
+    connection_id: String,
+    statement: String,
+    analyze: bool,
+}
+
+pub async fn explain(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Explain>,
+) -> Result<Json<Value>> {
+    let config = resolve(&app, &body.connection_id).await?;
+    let session = app.sessions.get_or_open(&id, &config).await?;
+    let plan = session.explain(&body.statement, body.analyze).await?;
+    Ok(Json(json!({ "plan": plan })))
+}
+
 /// Opens the tab's session without running anything.
 pub async fn connect(
     State(app): State<AppState>,

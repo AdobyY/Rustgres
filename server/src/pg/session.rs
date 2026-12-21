@@ -696,6 +696,39 @@ impl Session {
         Ok(value.map(str::to_owned))
     }
 
+    /// Returns the plan of one statement. Analyzing runs it, and then undoes what it did.
+    pub async fn explain(&self, statement: &str, analyze: bool) -> Result<String, PgFail> {
+        let state = &mut *self.state.lock().await;
+        let statements = sql::split(statement);
+        let [statement] = statements.as_slice() else {
+            return Err(rejected("Select one statement to explain."));
+        };
+        self.close_cursor(state).await?;
+        let owns_tx = match self.tx() {
+            Tx::Auto => true,
+            Tx::Open => false,
+            Tx::Failed => return Err(rejected("Roll back the failed transaction first.")),
+        };
+        let guard = if owns_tx { "BEGIN".into() } else { format!("SAVEPOINT {CURSOR}") };
+        self.exec(&guard).await.map_err(|e| self.fail(e))?;
+        let prefix = if analyze { "EXPLAIN (ANALYZE, BUFFERS) " } else { "EXPLAIN " };
+        // This protocol refuses text that holds several statements.
+        let result = self.client.query_typed(&format!("{prefix}{}", statement.text), &[]).await;
+        if owns_tx {
+            self.roll_back().await;
+        } else {
+            self.undo_guard(false).await?;
+        }
+        let rows = result.map_err(|e| {
+            let position = char_position(&e).map(|p| p.saturating_sub(prefix.len() as u32));
+            let mut fail = self.fail(e);
+            fail.position = position.map(|p| sql::utf16_offset(statement, p));
+            fail
+        })?;
+        let lines: Result<Vec<&str>, _> = rows.iter().map(|row| row.try_get(0)).collect();
+        Ok(lines?.join("\n"))
+    }
+
     /// Applies statements that must each affect exactly one row. If any does not, none applies.
     pub async fn apply(&self, statements: &[String]) -> Result<(), ApplyFail> {
         let state = &mut *self.state.lock().await;
