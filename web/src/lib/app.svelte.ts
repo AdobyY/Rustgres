@@ -22,6 +22,7 @@ export const app = $state({
   /** A message about something that needs attention. */
   notice: null as string | null,
   question: null as Question | null,
+  palette: null as null | "commands" | "history" | "tables",
 });
 
 function readTheme(): Theme {

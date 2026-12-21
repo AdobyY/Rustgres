@@ -120,7 +120,11 @@
 
   onMount(() => {
     box.addEventListener("wheel", wheel, { passive: false });
-    result.grid = { goToEnd: () => goToEnd(), addRow, deleteRows, setNull, undo };
+    result.grid = { goToEnd: () => goToEnd(), addRow, deleteRows, setNull, undo,
+      copy: () => report(copy()),
+      view: () => report(open()),
+      sort: (descending) => sortBy(cursor.column, descending),
+    };
     if (result.place) void scrollTo(first);
     return () => {
       result.grid = undefined;

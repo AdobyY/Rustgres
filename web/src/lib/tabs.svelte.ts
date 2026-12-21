@@ -20,6 +20,9 @@ export interface GridTools {
   deleteRows: () => void;
   setNull: () => void;
   undo: () => void;
+  copy: () => void;
+  view: () => void;
+  sort: (descending: boolean) => void;
 }
 
 /** Where the grid was when its tab was left. */
@@ -160,6 +163,7 @@ export class Tab {
   shown = $state<Result>();
   pane = $state<Pane>("result");
   messages = $state<Message[]>([]);
+  plan = $state.raw<{ text: string; analyzed: boolean } | null>(null);
   failure = $state<Message | null>(null);
   /** UTF-16 offset of the error in the editor. */
   errorAt = $state<number | null>(null);
@@ -249,6 +253,7 @@ export class Tab {
     this.running = true;
     this.results = [];
     this.shown = undefined;
+    this.plan = null;
     this.messages = [];
     this.failure = null;
     this.errorAt = null;
@@ -332,6 +337,29 @@ export class Tab {
         this.schemaChanged = false;
         if (this.connectionId === app.connectionId) void catalog.refresh();
       }
+    }
+  }
+
+  /** Shows the plan of one statement. `base` is where it starts in the editor. */
+  async explain(statement: string, base: number, analyze: boolean) {
+    if (this.running) return;
+    this.running = true;
+    this.failure = null;
+    this.errorAt = null;
+    this.messages = [];
+    try {
+      const body = { connectionId: this.connectionId, statement, analyze };
+      const { plan } = await api<{ plan: string }>("POST", `/tabs/${this.id}/explain`, body);
+      this.plan = { text: plan, analyzed: analyze };
+      this.pane = "plan";
+    } catch (e) {
+      const error = e instanceof ApiFail ? e.pg : null;
+      this.failure = { kind: "error", text: errorText(e), error: error ?? undefined };
+      this.messages.push(this.failure);
+      if (error && error.position !== null) this.errorAt = base + error.position;
+      this.pane = "messages";
+    } finally {
+      this.running = false;
     }
   }
 
@@ -482,6 +510,12 @@ class Tabs {
   reopen() {
     const tab = this.closed.pop();
     if (tab) this.add(new Tab({ id: crypto.randomUUID(), connectionId: tab.connectionId, title: tab.title, sql: tab.sql, revision: 0 }));
+  }
+
+  /** Drops the tabs of a deleted connection. */
+  forget(connectionId: string) {
+    this.list = this.list.filter((tab) => tab.connectionId !== connectionId);
+    this.closed = this.closed.filter((tab) => tab.connectionId !== connectionId);
   }
 
   saveAll(leaving = false) {

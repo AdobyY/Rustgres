@@ -3,12 +3,16 @@
   import ConnectionForm from "./components/ConnectionForm.svelte";
   import Dialog from "./components/Dialog.svelte";
   import Icon from "./components/Icon.svelte";
+  import { handleShortcut } from "./lib/commands";
   import Login from "./components/Login.svelte";
+  import Palette from "./components/Palette.svelte";
   import TopBar from "./components/TopBar.svelte";
   import Workspace from "./components/Workspace.svelte";
 
   start();
 </script>
+
+<svelte:window onkeydowncapture={handleShortcut} />
 
 {#if app.loggedIn === false}
   <Login />
@@ -30,6 +34,10 @@
     <span>{app.notice}</span>
     <button class="icon" aria-label="Dismiss" onclick={() => (app.notice = null)}><Icon name="close" /></button>
   </div>
+{/if}
+
+{#if app.palette}
+  {#key app.palette}<Palette mode={app.palette} />{/key}
 {/if}
 
 {#if app.question}

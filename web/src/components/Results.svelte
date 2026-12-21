@@ -18,6 +18,9 @@
         }}>{tab.results.length > 1 ? `Result ${i + 1}` : "Result"}</button
       >
     {/each}
+    {#if tab.plan}
+      <button role="tab" aria-selected={tab.pane === "plan"} onclick={() => (tab.pane = "plan")}>Plan</button>
+    {/if}
     <button role="tab" aria-selected={tab.pane === "messages"} onclick={() => (tab.pane = "messages")}>
       Messages{#if tab.messages.length}&nbsp;<span class="muted">{tab.messages.length}</span>{/if}
     </button>
@@ -25,6 +28,15 @@
 
   {#if tab.pane === "result" && tab.shown}
     {#key tab.shown}<Grid {tab} result={tab.shown} />{/key}
+  {:else if tab.pane === "plan" && tab.plan}
+    <section class="plan" aria-label="Plan">
+      {#if tab.plan.analyzed}
+        <p class="muted">The statement ran and was rolled back. Effects outside its transaction, such as sequence numbers used, are not undone.</p>
+      {/if}
+      <!-- Focusable, so that the keyboard can scroll it. -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <pre tabindex="0">{tab.plan.text}</pre>
+    </section>
   {:else if tab.pane === "result"}
     <p class="empty muted">
       {tab.running ? "Running…" : "Ctrl+Enter runs the statement at the cursor. Ctrl+Shift+Enter runs everything."}
@@ -52,5 +64,8 @@
   .messages { overflow: auto; font: 13px/1.6 var(--mono); overflow-wrap: anywhere; }
   .messages p { white-space: pre-wrap; }
   .messages > * + * { margin-top: 4px; }
+  .plan { display: block; padding: 12px 16px; overflow: auto; }
+  pre { margin: 0; font: 13px/1.6 var(--mono); }
+  .plan p { margin-bottom: 8px; }
   .warning { color: var(--warning-text); }
 </style>

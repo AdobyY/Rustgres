@@ -1,5 +1,6 @@
 <script lang="ts">
   import { app, currentConnection, nextTheme, selectConnection } from "../lib/app.svelte";
+  import { shortcutText } from "../lib/commands";
   import { toggleTree, treeShown } from "../lib/layout.svelte";
   import Icon from "./Icon.svelte";
 
@@ -35,6 +36,7 @@
     <Icon name="plus" />
   </button>
   <span class="space"></span>
+  <button class="quiet" onclick={() => (app.palette = "commands")}>Commands <kbd>{shortcutText("Ctrl+K")}</kbd></button>
   <button class="icon" aria-label="Theme: {app.theme}" title="Theme: {app.theme}" onclick={nextTheme}>
     <Icon name={themeIcon[app.theme]} />
   </button>
@@ -46,5 +48,6 @@
   .connection { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
   .mark { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--mark); }
   select { width: auto; max-width: 320px; }
+  kbd { margin-left: 4px; color: var(--muted); font: 12px var(--mono); }
   .space { flex: 1; }
 </style>
