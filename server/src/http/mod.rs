@@ -1,5 +1,6 @@
 pub mod auth;
 mod connections;
+mod files;
 mod tabs;
 
 use crate::{AppState, error::ApiError};
@@ -44,6 +45,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/login", post(auth::login))
         .nest("/api", private)
+        .fallback(files::serve)
         .layer(from_fn(auth::require_same_origin))
         .layer(from_fn(headers))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))

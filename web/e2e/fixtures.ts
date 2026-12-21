@@ -1,0 +1,97 @@
+import { test as base, expect, type APIRequestContext, type Page } from "@playwright/test";
+
+export const PASSWORD = "test";
+
+/** How the Rustgres server under test reaches Postgres. */
+export const server = {
+  host: process.env.E2E_PG_HOST ?? "pg19",
+  port: Number(process.env.E2E_PG_PORT ?? 5432),
+  user: "postgres",
+  password: "test",
+};
+
+export interface Backend {
+  api: APIRequestContext;
+  database: string;
+  /** Saves a connection to the test's own database. */
+  connect(change?: object): Promise<string>;
+  /** Runs SQL outside the interface and returns its rows. */
+  sql(script: string): Promise<string[][]>;
+}
+
+export const test = base.extend<{ backend: Backend; workspace: Page }>({
+  baseURL: async ({}, use, info) => {
+    const url = process.env.E2E_URL ?? `http://127.0.0.1:${58432 + info.parallelIndex}`;
+    await use(url);
+  },
+
+  /** An empty Rustgres and an empty database. */
+  backend: async ({ playwright, baseURL }, use, info) => {
+    const api = await playwright.request.newContext({ baseURL: baseURL! });
+    expect((await api.post("/api/login", { data: { password: PASSWORD } })).ok()).toBe(true);
+    for (const tab of await (await api.get("/api/tabs")).json()) await api.delete(`/api/tabs/${tab.id}`);
+    for (const c of await (await api.get("/api/connections")).json()) {
+      if (c.id !== "env") await api.delete(`/api/connections/${c.id}`);
+    }
+    await api.put("/api/settings/theme", { data: { value: "system" } });
+    await api.put("/api/settings/layout", { data: { value: "{}" } });
+
+    const form = (database: string) => ({
+      ...server, database, name: database, sslMode: "disable", caCert: null, readOnly: false, color: null,
+    });
+    const save = async (data: object) => {
+      const saved = await api.post("/api/connections", { data });
+      expect(saved.ok()).toBe(true);
+      return (await saved.json()).id as string;
+    };
+    const run = async (tab: string, connectionId: string, script: string) => {
+      const reply = await api.post(`/api/tabs/${tab}/run`, { data: { connectionId, script } });
+      const lines = (await reply.text()).trimEnd().split("\n").map((line) => JSON.parse(line));
+      const failed = lines.find((line) => line.type === "failed");
+      if (failed) throw new Error(`${failed.error.message}: ${script}`);
+      return lines.filter(Array.isArray);
+    };
+
+    const database = `e2e_${info.parallelIndex}_${Date.now()}`;
+    const admin = await save(form("postgres"));
+    await run("admin", admin, `create database ${database}`);
+    const direct = await save(form(database));
+    await run("direct", direct, "select 1");
+    for (const id of [admin, direct]) await api.delete(`/api/connections/${id}`);
+
+    await use({
+      api,
+      database,
+      connect: (change = {}) => save({ ...form(database), name: "shop", ...change }),
+      sql: async (script) => {
+        const id = await save(form(database));
+        try {
+          return await run("direct", id, script);
+        } finally {
+          await api.delete(`/api/connections/${id}`);
+        }
+      },
+    });
+
+    await api.post("/api/tabs/direct/disconnect");
+    const id = await save(form("postgres"));
+    await run("admin", id, `drop database ${database} with (force)`);
+    await api.delete(`/api/connections/${id}`);
+    await api.dispose();
+  },
+
+  /** A logged-in page with one connection. */
+  workspace: async ({ page, backend }, use) => {
+    await backend.connect();
+    await login(page);
+    await use(page);
+  },
+});
+
+export async function login(page: Page) {
+  await page.goto("/");
+  await page.getByLabel("Password").fill(PASSWORD);
+  await page.getByRole("button", { name: "Log in" }).click();
+}
+
+export { expect };

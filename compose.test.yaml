@@ -36,6 +36,25 @@ services:
       - target:/target
       - registry:/usr/local/cargo/registry
 
+  # Four separate servers, one for each parallel browser test worker.
+  app:
+    profiles: [tools]
+    build: { context: ., target: dev }
+    init: true
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        for port in 8432 8433 8434 8435; do
+          RUSTGRES_PORT=$$port RUSTGRES_DATA_DIR=/tmp/data-$$port /target/debug/rustgres &
+        done
+        wait
+    environment:
+      RUSTGRES_PASSWORD: test
+    ports: ["127.0.0.1:58432-58435:8432-8435"]
+    volumes:
+      - .:/src
+      - target:/target
+
 volumes:
   target:
   registry:

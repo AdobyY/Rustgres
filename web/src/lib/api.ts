@@ -1,0 +1,129 @@
+export type SslMode = "disable" | "prefer" | "require" | "verify-full";
+export type Tx = "auto" | "open" | "failed";
+export type End = "all" | "more" | "discarded" | "firstPage";
+/** Values are Postgres's own text. Long ones are shortened. */
+export type Cell = string | null | { short: string; bytes: number };
+
+export interface PgFail {
+  kind: "sql" | "connection" | "refused" | "rejected" | "expired";
+  message: string;
+  detail: string | null;
+  hint: string | null;
+  sqlstate: string | null;
+  /** UTF-16 offset into the submitted script. */
+  position: number | null;
+}
+
+export interface Column {
+  name: string;
+  typeName: string;
+}
+
+export type StreamEvent =
+  | { type: "statement"; index: number; start: number; end: number; sql: string }
+  | { type: "columns"; index: number; resultId?: number; columns: Column[] }
+  | { type: "done"; index: number; rows: number; ms: number; end: End }
+  | { type: "notice"; severity: string; message: string }
+  | { type: "failed"; index: number; error: PgFail }
+  | { type: "tx"; state: Tx };
+
+/** An array is a row. */
+export type StreamItem = StreamEvent | Cell[];
+
+export interface ConnectionFields {
+  name: string;
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  /** `null` keeps the saved password. */
+  password: string | null;
+  sslMode: SslMode;
+  caCert: string | null;
+  readOnly: boolean;
+  color: string | null;
+}
+
+export interface Connection extends Omit<ConnectionFields, "password"> {
+  id: string;
+  hasPassword: boolean;
+}
+
+export class ApiFail extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly pg: PgFail | null = null,
+    readonly body: unknown = null,
+  ) {
+    super(message);
+  }
+}
+
+let onLoggedOut = () => {};
+
+/** Called when the server no longer accepts this browser's login. */
+export function whenLoggedOut(action: () => void) {
+  onLoggedOut = action;
+}
+
+export async function request(
+  method: string,
+  path: string,
+  body?: unknown,
+  options: { signal?: AbortSignal; keepalive?: boolean } = {},
+): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(`/api${path}`, {
+      method,
+      headers: body === undefined ? {} : { "content-type": "application/json" },
+      body: body === undefined ? null : JSON.stringify(body),
+      ...options,
+    });
+  } catch (e) {
+    if (options.signal?.aborted) throw e;
+    throw new ApiFail(0, "offline", "Rustgres is not answering. Check that its container is running.");
+  }
+  if (response.ok) return response;
+  const parsed = await response.json().catch(() => null);
+  const error = parsed?.error;
+  if (error?.code === "login_required") onLoggedOut();
+  throw new ApiFail(
+    response.status,
+    error?.code ?? "unknown",
+    error?.message ?? `The request failed (${response.status}).`,
+    error?.pg ?? null,
+    parsed,
+  );
+}
+
+export async function api<T = void>(method: string, path: string, body?: unknown): Promise<T> {
+  const text = await (await request(method, path, body)).text();
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+
+/** Reads a streamed reply, one JSON value per line, as it arrives. */
+export async function* readEvents(response: Response): AsyncGenerator<StreamItem> {
+  if (!response.body) return;
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let rest = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const lines = (rest + value).split("\n");
+      rest = lines.pop() ?? "";
+      for (const line of lines) if (line) yield JSON.parse(line);
+    }
+    if (rest) yield JSON.parse(rest);
+  } finally {
+    // Leaving the loop early stops the work on the server.
+    reader.cancel().catch(() => {});
+  }
+}
+
+export function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
