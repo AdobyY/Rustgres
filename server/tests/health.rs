@@ -1,0 +1,22 @@
+use axum::{body::Body, http::Request};
+use http_body_util::BodyExt;
+use rustgres::{AppState, config::Config, http::router};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn healthz_needs_no_login() {
+    let config = Config {
+        password: "test".into(),
+        key: None,
+        data_dir: "unused".into(),
+        port: 0,
+        secure_cookie: false,
+        database_url: None,
+    };
+    let app = router(AppState { config: Arc::new(config) });
+    let response =
+        app.oneshot(Request::get("/healthz").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), "ok");
+}

@@ -1,0 +1,41 @@
+# Test databases, and a container that runs cargo:
+#   docker compose -f compose.test.yaml up -d --wait pg15 pg19
+#   docker compose -f compose.test.yaml run --rm cargo test
+name: rustgres-test
+
+x-postgres: &postgres
+  environment:
+    POSTGRES_PASSWORD: test
+  command: ["-c", "fsync=off", "-c", "max_connections=300"]
+  healthcheck:
+    test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+    interval: 1s
+    retries: 60
+
+services:
+  pg15:
+    <<: *postgres
+    image: postgres:15-alpine
+    ports: ["127.0.0.1:55415:5432"]
+    tmpfs: ["/var/lib/postgresql/data"]
+  pg19:
+    <<: *postgres
+    image: postgres:19-alpine
+    ports: ["127.0.0.1:55419:5432"]
+    tmpfs: ["/var/lib/postgresql"]
+  cargo:
+    profiles: [tools]
+    build: { context: ., target: dev }
+    entrypoint: ["cargo"]
+    environment:
+      CARGO_TARGET_DIR: /target
+      TEST_PG15: pg15:5432
+      TEST_PG19: pg19:5432
+    volumes:
+      - .:/src
+      - target:/target
+      - registry:/usr/local/cargo/registry
+
+volumes:
+  target:
+  registry:
