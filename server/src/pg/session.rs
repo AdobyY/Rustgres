@@ -12,7 +12,7 @@ use std::{
     pin::pin,
     sync::{
         Arc, Mutex as SyncMutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -64,6 +64,7 @@ pub struct Session {
     tls: MakeRustlsConnect,
     lost: Arc<SyncMutex<Option<PgFail>>>,
     tx: SyncMutex<Tx>,
+    reopened: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -89,12 +90,29 @@ impl Session {
             tls,
             lost,
             tx: SyncMutex::new(Tx::Auto),
+            reopened: AtomicBool::new(false),
             state: Mutex::new(State { cursor: None, notices }),
         })
     }
 
     pub fn is_lost(&self) -> bool {
         self.client.is_closed()
+    }
+
+    /// Marks a session that replaces one the tab lost, which the next run mentions.
+    pub fn set_reopened(&self, reopened: bool) {
+        self.reopened.store(reopened, Ordering::Relaxed);
+    }
+
+    /// Why the connection ended, if that ended a transaction and nobody has been told.
+    pub fn lost_transaction(&self) -> Option<PgFail> {
+        let tx = *self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.is_lost() || tx == Tx::Auto {
+            return None;
+        }
+        let reason = self.lost.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let unknown = || PgFail::new(FailKind::Connection, "The connection was lost.");
+        Some(PgFail { kind: FailKind::Connection, ..reason.unwrap_or_else(unknown) })
     }
 
     pub fn is_busy(&self) -> bool {
@@ -115,6 +133,12 @@ impl Session {
     /// Runs statements in order and stops at the first failure.
     pub async fn run(&self, script: &str, out: Out) {
         let state = &mut *self.state.lock().await;
+        if self.reopened.swap(false, Ordering::Relaxed) {
+            let message = "The connection had closed and was reopened. Temporary tables and \
+                           settings from before are gone.";
+            let notice = Event::Notice { severity: "WARNING".into(), message: message.into() };
+            let _ = out.send(notice).await;
+        }
         let statements = sql::split(script);
         for (index, statement) in statements.iter().enumerate() {
             let last = index + 1 == statements.len();
@@ -122,6 +146,9 @@ impl Session {
                 Ok(()) => {}
                 Err(Stop::Closed) => return self.abandon(state).await,
                 Err(Stop::Fail(error)) => {
+                    if error.kind == FailKind::Connection {
+                        self.set_tx(Tx::Auto);
+                    }
                     let _ = out.send(Event::Failed { index, error }).await;
                     break;
                 }

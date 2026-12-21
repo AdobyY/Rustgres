@@ -108,6 +108,34 @@ pub async fn run(
     Ok(stream(receiver, Some(history)))
 }
 
+/// Opens the tab's session without running anything.
+pub async fn connect(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Connect>,
+) -> Result<StatusCode> {
+    let config = resolve(&app, &body.connection_id).await?;
+    app.sessions.get_or_open(&id, &config).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Connect {
+    connection_id: String,
+}
+
+#[derive(Deserialize)]
+pub struct Script {
+    script: String,
+}
+
+/// Finds the statements in a script, so the editor needs no splitter of its own.
+pub async fn split(Json(body): Json<Script>) -> Json<Value> {
+    let range = |s: crate::sql::Statement| json!({ "start": s.start, "end": s.end });
+    Json(crate::sql::split(&body.script).into_iter().map(range).collect())
+}
+
 fn session(app: &AppState, tab: &str) -> Result<Arc<Session>> {
     app.sessions.get(tab).ok_or_else(|| ApiError::not_found("The tab's session"))
 }

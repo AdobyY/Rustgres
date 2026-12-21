@@ -84,6 +84,8 @@ export const test = base.extend<{ backend: Backend; workspace: Page }>({
   workspace: async ({ page, backend }, use) => {
     await backend.connect();
     await login(page);
+    // Tests may add connections of their own, which this page must not pick up.
+    await expect(page.getByRole("textbox", { name: "SQL" })).toBeVisible();
     await use(page);
   },
 });

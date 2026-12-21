@@ -47,6 +47,9 @@ export function nextTheme() {
 
 whenLoggedOut(() => (app.loggedIn = false));
 
+/** Work to finish before the workspace is shown. */
+export const whenEntering: (() => Promise<void>)[] = [];
+
 /** Shows a background failure, unless it was only the login running out. */
 export function report(work: Promise<unknown>) {
   work.catch((e) => {
@@ -75,6 +78,7 @@ export async function enter() {
     localStorage.setItem("theme", app.theme);
     applyTheme();
   }
+  await Promise.all(whenEntering.map((load) => load()));
   setConnections(connections);
   app.loggedIn = true;
 }

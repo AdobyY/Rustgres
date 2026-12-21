@@ -1,8 +1,12 @@
 //! Open sessions by tab id, closed when their browser stops answering.
 
-use super::{connect::ConnConfig, event::PgFail, session::Session};
+use super::{
+    connect::ConnConfig,
+    event::{FailKind, PgFail, Tx},
+    session::Session,
+};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, Instant},
 };
@@ -30,7 +34,23 @@ struct Entry {
     last_seen: Instant,
 }
 
-type Entries = Mutex<HashMap<String, Entry>>;
+#[derive(Default)]
+struct Tabs {
+    entries: HashMap<String, Entry>,
+    /// Tabs whose open transaction was rolled back because their browser went quiet.
+    timed_out: HashSet<String>,
+}
+
+type Entries = Mutex<Tabs>;
+
+/// What a tab's next statement should use.
+enum Next {
+    Session(Arc<Session>),
+    /// Open a session. `reopened` is true when the tab lost an earlier one.
+    Open {
+        reopened: bool,
+    },
+}
 
 pub struct Registry {
     entries: Arc<Entries>,
@@ -45,43 +65,64 @@ impl Registry {
     }
 
     /// Returns the tab's session, opening one when it has none, lost it, or changed connection.
+    ///
+    /// Fails once when an open transaction was lost, so that its loss cannot go unnoticed.
     pub async fn get_or_open(
         &self,
         tab: &str,
         config: &ConnConfig,
     ) -> Result<Arc<Session>, PgFail> {
-        if let Some(session) = self.usable(tab, config) {
-            return Ok(session);
-        }
+        let reopened = match self.next(tab, config)? {
+            Next::Session(session) => return Ok(session),
+            Next::Open { reopened } => reopened,
+        };
         let opened = Arc::new(Session::open(config).await?);
+        opened.set_reopened(reopened);
         // Another request may have opened one meanwhile. Keep the first.
-        if let Some(session) = self.usable(tab, config) {
+        if let Next::Session(session) = self.next(tab, config)? {
             return Ok(session);
         }
         let entry =
             Entry { config: config.clone(), session: opened.clone(), last_seen: Instant::now() };
-        lock(&self.entries).insert(tab.to_owned(), entry);
+        lock(&self.entries).entries.insert(tab.to_owned(), entry);
         Ok(opened)
     }
 
-    fn usable(&self, tab: &str, config: &ConnConfig) -> Option<Arc<Session>> {
-        let mut entries = lock(&self.entries);
-        let entry = entries.get_mut(tab)?;
+    fn next(&self, tab: &str, config: &ConnConfig) -> Result<Next, PgFail> {
+        let mut tabs = lock(&self.entries);
+        if tabs.timed_out.remove(tab) {
+            let message = "This tab was out of contact for too long, so its connection was closed.";
+            return Err(PgFail::new(FailKind::Connection, message));
+        }
+        let Some(entry) = tabs.entries.get_mut(tab) else {
+            return Ok(Next::Open { reopened: false });
+        };
         entry.last_seen = Instant::now();
-        (entry.config == *config && !entry.session.is_lost()).then(|| entry.session.clone())
+        if entry.config != *config {
+            return Ok(Next::Open { reopened: false });
+        }
+        if !entry.session.is_lost() {
+            return Ok(Next::Session(entry.session.clone()));
+        }
+        let lost_transaction = entry.session.lost_transaction();
+        tabs.entries.remove(tab);
+        match lost_transaction {
+            Some(reason) => Err(reason),
+            None => Ok(Next::Open { reopened: true }),
+        }
     }
 
     pub fn get(&self, tab: &str) -> Option<Arc<Session>> {
-        let mut entries = lock(&self.entries);
-        let entry = entries.get_mut(tab)?;
+        let mut tabs = lock(&self.entries);
+        let entry = tabs.entries.get_mut(tab)?;
         entry.last_seen = Instant::now();
         Some(entry.session.clone())
     }
 
     pub fn ping(&self, tabs: &[String]) {
-        let mut entries = lock(&self.entries);
+        let mut open = lock(&self.entries);
         for tab in tabs {
-            if let Some(entry) = entries.get_mut(tab) {
+            if let Some(entry) = open.entries.get_mut(tab) {
                 entry.last_seen = Instant::now();
             }
         }
@@ -89,14 +130,18 @@ impl Registry {
 
     /// Ends the tab's session. Postgres rolls back any open transaction.
     pub async fn close(&self, tab: &str) {
-        let entry = lock(&self.entries).remove(tab);
+        let entry = {
+            let mut tabs = lock(&self.entries);
+            tabs.timed_out.remove(tab);
+            tabs.entries.remove(tab)
+        };
         if let Some(entry) = entry {
             let _ = entry.session.cancel().await;
         }
     }
 }
 
-fn lock(entries: &Entries) -> MutexGuard<'_, HashMap<String, Entry>> {
+fn lock(entries: &Entries) -> MutexGuard<'_, Tabs> {
     entries.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -108,9 +153,15 @@ async fn clean_up(entries: Weak<Entries>, limits: Limits) {
         timer.tick().await;
         let Some(entries) = entries.upgrade() else { return };
         let sessions: Vec<Arc<Session>> = {
-            let mut entries = lock(&entries);
-            entries.retain(|_, entry| {
-                entry.last_seen.elapsed() < limits.session_idle || entry.session.is_busy()
+            let mut tabs = lock(&entries);
+            let Tabs { entries, timed_out } = &mut *tabs;
+            entries.retain(|tab, entry| {
+                let keep =
+                    entry.last_seen.elapsed() < limits.session_idle || entry.session.is_busy();
+                if !keep && entry.session.tx() != Tx::Auto {
+                    timed_out.insert(tab.clone());
+                }
+                keep
             });
             entries.values().map(|entry| entry.session.clone()).collect()
         };

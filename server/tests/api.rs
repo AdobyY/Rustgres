@@ -216,3 +216,25 @@ async fn unreachable_database_is_reported_before_streaming() {
     let body = json!({ "connectionId": "gone", "script": "select 1" });
     assert_eq!(app.post("/api/tabs/t/run", body).await.status, 404);
 }
+
+#[tokio::test]
+async fn scripts_are_split_for_the_editor() {
+    let app = App::new().login().await;
+    let r = app.post("/api/split", json!({ "script": "select '😀;'; select 2" })).await.ok();
+    assert_eq!(r.json(), json!([{ "start": 0, "end": 12 }, { "start": 14, "end": 22 }]));
+}
+
+#[tokio::test]
+async fn a_lost_session_can_be_reopened_without_running_anything() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let connect = json!({ "connectionId": id });
+        app.post("/api/tabs/t/connect", connect).await.ok();
+        assert_eq!(app.get(&format!("/api/history?connectionId={id}")).await.json(), json!([]));
+        let sql = "select count(*) from pg_stat_activity
+                   where datname = current_database() and application_name = 'Rustgres'";
+        let row = db.client().await.query_one(sql, &[]).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), 1);
+    })
+    .await;
+}
