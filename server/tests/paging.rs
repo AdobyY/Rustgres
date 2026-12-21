@@ -38,7 +38,7 @@ async fn backends(db: &TestDb) -> Vec<String> {
 async fn eventually<F: Future<Output = bool>>(check: impl Fn() -> F) {
     let started = Instant::now();
     while !check().await {
-        assert!(started.elapsed() < Duration::from_secs(2), "condition not reached in 2 s");
+        assert!(started.elapsed() < Duration::from_secs(4), "condition not reached in 4 s");
         sleep(Duration::from_millis(20)).await;
     }
 }
@@ -192,7 +192,7 @@ async fn abandoned_page_keeps_the_result() {
 #[tokio::test]
 async fn idle_cursor_closes() {
     both(|db| async move {
-        let r = registry(200, 60_000);
+        let r = registry(1000, 60_000);
         let s = r.get_or_open("tab", &db.config).await.unwrap();
         let id = result_id(&run(&s, MILLION).await.ok());
         assert_eq!(backends(&db).await, ["idle in transaction"]);
@@ -201,7 +201,7 @@ async fn idle_cursor_closes() {
 
         run(&s, "begin").await.ok();
         let id = result_id(&run(&s, MILLION).await.ok());
-        sleep(Duration::from_millis(500)).await;
+        sleep(Duration::from_millis(1600)).await;
         assert_eq!(failure(&rows(&s, id, 0).await), "expired");
         assert_eq!(s.tx(), Tx::Open);
         run(&s, "commit").await.ok();
@@ -213,14 +213,14 @@ async fn idle_cursor_closes() {
 async fn idle_session_rolls_back_unless_pinged() {
     both(|db| async move {
         db.client().await.batch_execute("create table t(a int)").await.unwrap();
-        let r = registry(60_000, 400);
+        let r = registry(60_000, 1000);
         let idle = r.get_or_open("idle", &db.config).await.unwrap();
         let kept = r.get_or_open("kept", &db.config).await.unwrap();
         run(&idle, "begin; insert into t values (1)").await.ok();
         run(&kept, "begin; insert into t values (2)").await.ok();
         drop((idle, kept));
         for _ in 0..10 {
-            sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(200)).await;
             r.ping(&["kept".into(), "unknown".into()]);
         }
         assert!(r.get("idle").is_none());

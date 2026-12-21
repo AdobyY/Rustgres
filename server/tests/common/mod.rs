@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod app;
+
 use rustgres::{
     pg::{connect::ConnConfig, session::Session},
     store::SslMode,

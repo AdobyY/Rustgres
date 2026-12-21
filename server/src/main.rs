@@ -3,7 +3,6 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
     process::ExitCode,
-    sync::Arc,
     time::Duration,
 };
 
@@ -38,7 +37,7 @@ fn serve() -> ExitCode {
 async fn run(config: Config) -> Result<(), String> {
     let port = config.port;
     let store = Store::open(&config.data_dir, config.key).map_err(|e| e.to_string())?;
-    let app = router(AppState { config: Arc::new(config), store: Arc::new(store) });
+    let app = router(AppState::new(config, store));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await
         .map_err(|e| format!("Cannot listen on port {port}: {e}"))?;
