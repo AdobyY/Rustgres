@@ -137,6 +137,25 @@ async fn cancel_stops_pg_sleep() {
     .await;
 }
 
+/// Postgres can deliver one cancel request twice, so a copy may arrive during the clean-up.
+#[tokio::test]
+async fn repeated_cancels_leave_no_failed_transaction() {
+    both(|db| async move {
+        let s = db.session().await;
+        for _ in 0..10 {
+            let (out, ()) = tokio::join!(run(&s, "select pg_sleep(30)"), async {
+                sleep(Duration::from_millis(50)).await;
+                let cancels = (0..12).map(|_| s.cancel());
+                futures_util::future::join_all(cancels).await;
+            });
+            assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
+            sleep(Duration::from_millis(50)).await;
+            run(&s, "select 1").await.ok();
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn cancel_during_paging_recovers() {
     both(|db| async move {

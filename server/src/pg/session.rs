@@ -406,6 +406,17 @@ impl Session {
         self.client.batch_execute(text).await
     }
 
+    /// Ends a transaction that Rustgres opened.
+    async fn roll_back(&self) {
+        // Postgres can deliver a cancel request twice. A late copy may stop the ROLLBACK itself.
+        for _ in 0..20 {
+            match self.exec("ROLLBACK").await {
+                Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED) => {}
+                _ => return,
+            }
+        }
+    }
+
     /// Undoes the `BEGIN` or savepoint made before declaring a cursor.
     async fn undo_guard(&self, owns_tx: bool) -> Result<(), PgFail> {
         let undo = match owns_tx {
@@ -419,7 +430,7 @@ impl Session {
     async fn failed_statement(&self, owns_tx: bool, e: tokio_postgres::Error) -> PgFail {
         let fail = self.fail(e);
         if owns_tx {
-            let _ = self.exec("ROLLBACK").await;
+            self.roll_back().await;
         } else if self.tx() != Tx::Auto {
             self.set_tx(Tx::Failed);
         }
@@ -429,7 +440,7 @@ impl Session {
     async fn failed_fetch(&self, state: &mut State, fail: PgFail) -> PgFail {
         match state.cursor.take() {
             Some(Cursor { owns_tx: true, .. }) => {
-                let _ = self.exec("ROLLBACK").await;
+                self.roll_back().await;
             }
             _ => self.set_tx(Tx::Failed),
         }
@@ -439,7 +450,10 @@ impl Session {
     async fn close_cursor(&self, state: &mut State) -> Result<(), PgFail> {
         let Some(cursor) = state.cursor.take() else { return Ok(()) };
         let close = if cursor.owns_tx { "COMMIT".into() } else { format!("CLOSE {CURSOR}") };
-        self.exec(&close).await.map_err(|e| self.fail(e))
+        match self.exec(&close).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.failed_statement(cursor.owns_tx, e).await),
+        }
     }
 
     /// Stops work whose reader has gone.
@@ -447,7 +461,7 @@ impl Session {
         let _ = self.cancel.cancel_query(self.tls.clone()).await;
         let check = match state.cursor.take() {
             Some(Cursor { owns_tx: true, .. }) => {
-                let _ = self.exec("ROLLBACK").await;
+                self.roll_back().await;
                 return;
             }
             Some(_) => format!("CLOSE {CURSOR}"),

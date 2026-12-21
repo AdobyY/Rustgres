@@ -45,17 +45,18 @@
 
   function measure() {
     return result.columns.map((column, i) => {
-      let longest = Math.max(column.name.length, column.typeName.length * 0.85) + 1;
-      for (const row of result.rows.slice(0, 50)) longest = Math.max(longest, cellText(row[i]!).length, row[i] === null ? 4 : 0);
-      return Math.round(Math.min(400, Math.max(64, longest * CHAR + 20)));
+      let longest = column.name.length + column.typeName.length + 1;
+      for (const row of result.rows.slice(0, 100)) longest = Math.max(longest, cellText(row[i]!).length, 4);
+      return Math.round(Math.min(400, longest * CHAR + 20));
     });
   }
 
-  let measured = false;
+  // svelte-ignore state_referenced_locally
+  let measured = result.rows.length;
   $effect(() => {
-    // Column widths follow the first rows, then stay put.
-    if (measured || !result.rows.length) return;
-    measured = true;
+    // Column widths follow the first 100 rows as they arrive, then stay put.
+    if (measured >= 100 || result.rows.length <= measured) return;
+    measured = result.rows.length;
     widths = untrack(measure);
   });
 
@@ -311,6 +312,8 @@
   .wrap { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; min-height: 0; }
   .banner { display: flex; align-items: center; gap: 12px; padding: 6px 16px; border-bottom: 1px solid var(--border); background: var(--raised); }
   .grid { grid-row: 2; position: relative; overflow: auto; font: 13px/28px var(--mono); overflow-anchor: none; user-select: none; }
+  /* The active cell shows the focus. */
+  .grid:has(.active):focus-visible { outline: none; }
   .grid:focus-visible { outline-offset: -2px; }
   .head { position: sticky; top: 0; z-index: 2; height: 30px; min-width: 100%; border-bottom: 1px solid var(--border); background: var(--surface); line-height: 30px; }
   .track { position: relative; }
