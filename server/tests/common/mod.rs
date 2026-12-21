@@ -26,6 +26,20 @@ impl TestDb {
     pub async fn client(&self) -> tokio_postgres::Client {
         client(&self.config).await
     }
+
+    /// A second, empty database on the same server. End with [`TestDb::drop`].
+    pub async fn another(&self) -> TestDb {
+        let mut copy = self.clone();
+        copy.config.database += "_copy";
+        let create = format!("CREATE DATABASE {}", copy.config.database);
+        client(&server(self.version)).await.batch_execute(&create).await.unwrap();
+        copy
+    }
+
+    pub async fn drop(self) {
+        let drop = format!("DROP DATABASE {} WITH (FORCE)", self.config.database);
+        client(&server(self.version)).await.batch_execute(&drop).await.unwrap();
+    }
 }
 
 async fn client(c: &ConnConfig) -> tokio_postgres::Client {

@@ -12,6 +12,7 @@ pub struct AppState {
     pub config: Arc<config::Config>,
     pub store: Arc<store::Store>,
     pub sessions: Arc<pg::registry::Registry>,
+    pub catalogs: Arc<pg::catalog::Catalogs>,
     pub auth: Arc<http::auth::Auth>,
 }
 
@@ -21,6 +22,7 @@ impl AppState {
         AppState {
             auth: Arc::new(http::auth::Auth::new(&config)),
             sessions: Arc::new(pg::registry::Registry::new(Default::default())),
+            catalogs: Arc::new(pg::catalog::Catalogs::new()),
             config: Arc::new(config),
             store: Arc::new(store),
         }

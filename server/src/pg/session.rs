@@ -166,7 +166,8 @@ impl Session {
         out: &Out,
     ) -> Result<(), Stop> {
         let Statement { text, start, end, kind } = statement;
-        let event = Event::Statement { index, start: *start, end: *end, sql: text.clone() };
+        let ddl = sql::is_ddl(text);
+        let event = Event::Statement { index, start: *start, end: *end, sql: text.clone(), ddl };
         send(out, event).await?;
         self.close_cursor(state).await?;
         let started = Instant::now();

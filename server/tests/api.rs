@@ -238,3 +238,40 @@ async fn a_lost_session_can_be_reopened_without_running_anything() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn the_catalog_is_served_and_ddl_is_flagged() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let out = run(&app, "t", &id, "create table orders(id int primary key); select 1").await;
+        let flags: Vec<_> = out.all("statement").iter().map(|s| s["ddl"].clone()).collect();
+        assert_eq!(flags, [json!(true), json!(false)]);
+
+        let get =
+            async |path: &str| app.get(&format!("/api/connections/{id}/catalog/{path}")).await;
+        assert_eq!(get("schemas").await.json(), json!([{ "name": "public", "system": false }]));
+        assert!(get("schemas?system=true").await.json().as_array().unwrap().len() > 2);
+        let table = get("objects?schema=public").await.json()[0].clone();
+        assert_eq!((&table["name"], &table["kind"]), (&json!("orders"), &json!("table")));
+        assert_eq!(get("search?q=RDE").await.json()[0], table);
+        let columns = json!([{ "name": "orders", "columns": ["id"] }]);
+        assert_eq!(get("completion?schema=public").await.json(), columns);
+        let details = get(&format!("details?kind=table&oid={}", table["oid"])).await.ok().json();
+        assert_eq!(details["columns"][0]["typeName"], "integer");
+        assert_eq!(get("details?kind=table&oid=1").await.status, 404);
+        assert_eq!(get("details?kind=sofa&oid=1").await.status, 400);
+
+        // The catalog connection is opened again after Postgres ends it.
+        db.client()
+            .await
+            .batch_execute(
+                "select pg_terminate_backend(pid) from pg_stat_activity
+                 where datname = current_database() and pid <> pg_backend_pid()",
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        get("schemas").await.ok();
+    })
+    .await;
+}

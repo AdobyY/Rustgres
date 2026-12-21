@@ -176,6 +176,7 @@ async fn resolve_exists(app: &AppState, id: &str) -> Result<()> {
 
 pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Result<StatusCode> {
     refuse_env(&id)?;
+    app.catalogs.close(&id);
     let tabs = app
         .with_store(move |store| {
             let tabs = store.list_tabs()?.into_iter().filter(|tab| tab.connection_id == id);

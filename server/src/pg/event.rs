@@ -19,6 +19,8 @@ pub enum Event {
         start: usize,
         end: usize,
         sql: String,
+        /// Whether it may change the schema tree.
+        ddl: bool,
     },
     Columns {
         index: usize,

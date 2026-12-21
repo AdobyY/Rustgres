@@ -1,0 +1,540 @@
+//! What a database contains: the schema tree, completion, and details with DDL.
+
+use super::{
+    connect::ConnConfig,
+    ddl,
+    event::{FailKind, PgFail},
+};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::{Duration, Instant},
+};
+use tokio_postgres::{Client, Row, types::Type};
+
+const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// Without a search path, Postgres writes every name in full. The time limits keep a lock held
+/// by someone's open transaction from blocking the tree.
+const SETTINGS: &str =
+    "SET search_path = ''; SET lock_timeout = '3s'; SET statement_timeout = '30s'";
+
+pub async fn open(config: &ConnConfig) -> Result<Client, PgFail> {
+    let client = config.connect().await?.client;
+    client.batch_execute(SETTINGS).await?;
+    Ok(client)
+}
+
+struct Entry {
+    config: ConnConfig,
+    client: Arc<Client>,
+    last_used: Instant,
+}
+
+type Entries = Mutex<HashMap<String, Entry>>;
+
+/// One connection per saved connection, shared by all catalog requests.
+pub struct Catalogs {
+    entries: Arc<Entries>,
+}
+
+impl Catalogs {
+    /// Must be called inside a Tokio runtime.
+    pub fn new() -> Catalogs {
+        let entries = Arc::new(Entries::default());
+        tokio::spawn(clean_up(Arc::downgrade(&entries)));
+        Catalogs { entries }
+    }
+
+    /// Returns the open connection, or opens one when there is none, it was lost or it changed.
+    pub async fn client(&self, id: &str, config: &ConnConfig) -> Result<Arc<Client>, PgFail> {
+        if let Some(client) = self.existing(id, config) {
+            return Ok(client);
+        }
+        let client = Arc::new(open(config).await?);
+        // Another request may have opened one meanwhile. Keep the first.
+        if let Some(first) = self.existing(id, config) {
+            return Ok(first);
+        }
+        let entry =
+            Entry { config: config.clone(), client: client.clone(), last_used: Instant::now() };
+        lock(&self.entries).insert(id.to_owned(), entry);
+        Ok(client)
+    }
+
+    fn existing(&self, id: &str, config: &ConnConfig) -> Option<Arc<Client>> {
+        let mut entries = lock(&self.entries);
+        let entry = entries.get_mut(id)?;
+        if entry.config != *config || entry.client.is_closed() {
+            return None;
+        }
+        entry.last_used = Instant::now();
+        Some(entry.client.clone())
+    }
+
+    pub fn close(&self, id: &str) {
+        lock(&self.entries).remove(id);
+    }
+}
+
+impl Default for Catalogs {
+    fn default() -> Self {
+        Catalogs::new()
+    }
+}
+
+fn lock(entries: &Entries) -> MutexGuard<'_, HashMap<String, Entry>> {
+    entries.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs until the owner is dropped.
+async fn clean_up(entries: Weak<Entries>) {
+    let mut timer = tokio::time::interval(Duration::from_secs(60));
+    loop {
+        timer.tick().await;
+        let Some(entries) = entries.upgrade() else { return };
+        lock(&entries).retain(|_, entry| entry.last_used.elapsed() < IDLE_LIMIT);
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Schema {
+    pub name: String,
+    pub system: bool,
+}
+
+const SYSTEM: &str = "(schema LIKE 'pg\\_%' OR schema = 'information_schema')";
+
+pub async fn schemas(client: &Client, system: bool) -> Result<Vec<Schema>, PgFail> {
+    let sql = format!(
+        "SELECT schema, system FROM (
+             SELECT schema, {SYSTEM} AS system
+             FROM (SELECT nspname::text AS schema FROM pg_catalog.pg_namespace) n
+         ) s
+         WHERE schema !~ '^pg_(toast|temp)' AND ($1 OR NOT system)
+         ORDER BY system, schema"
+    );
+    let rows = client.query_typed(&sql, &[(&system, Type::BOOL)]).await?;
+    Ok(rows.iter().map(|row| Schema { name: row.get(0), system: row.get(1) }).collect())
+}
+
+#[derive(Debug, Serialize)]
+pub struct Object {
+    pub oid: u32,
+    pub schema: String,
+    pub name: String,
+    pub kind: &'static str,
+    /// The partitioned table this is a partition of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u32>,
+    /// What tells functions with the same name apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+}
+
+/// Which system table describes an object. Ids are unique only within one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Relation,
+    Function,
+    Type,
+}
+
+impl Class {
+    pub fn of(kind: &str) -> Option<Class> {
+        match kind {
+            "table" | "foreign table" | "view" | "materialized view" | "sequence" => {
+                Some(Class::Relation)
+            }
+            "function" | "procedure" | "aggregate" => Some(Class::Function),
+            "type" => Some(Class::Type),
+            _ => None,
+        }
+    }
+}
+
+fn kind_name(code: &str) -> &'static str {
+    match code {
+        "r" | "p" => "table",
+        "f" => "foreign table",
+        "v" => "view",
+        "m" => "materialized view",
+        "S" => "sequence",
+        "fn p" => "procedure",
+        "fn a" => "aggregate",
+        "type" => "type",
+        _ => "function",
+    }
+}
+
+const OBJECTS: &str = "
+    SELECT c.oid, n.nspname::text AS schema, c.relname::text AS name, c.relkind::text AS kind,
+           i.inhparent AS parent, NULL::text AS arguments
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    LEFT JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid AND c.relispartition
+    WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm', 'S')
+    UNION ALL
+    SELECT p.oid, n.nspname::text, p.proname::text, 'fn ' || p.prokind::text, NULL,
+           pg_catalog.pg_get_function_identity_arguments(p.oid)
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    -- Creating a range type also creates functions, which are part of the type.
+    WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_depend d
+        WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = p.oid
+          AND d.refclassid = 'pg_catalog.pg_type'::pg_catalog.regclass AND d.deptype = 'i')
+    UNION ALL
+    SELECT t.oid, n.nspname::text, t.typname::text, 'type', NULL, NULL
+    FROM pg_catalog.pg_type t
+    JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+    LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
+    WHERE t.typtype IN ('e', 'd', 'r') OR (t.typtype = 'c' AND c.relkind = 'c')
+       OR (t.typtype = 'b'
+           AND NOT EXISTS (SELECT FROM pg_catalog.pg_type e WHERE e.typarray = t.oid))";
+
+fn object(row: &Row) -> Object {
+    Object {
+        oid: row.get("oid"),
+        schema: row.get("schema"),
+        name: row.get("name"),
+        kind: kind_name(row.get("kind")),
+        parent: row.get("parent"),
+        arguments: row.get("arguments"),
+    }
+}
+
+pub async fn objects(client: &Client, schema: &str) -> Result<Vec<Object>, PgFail> {
+    let sql =
+        format!("SELECT * FROM ({OBJECTS}) o WHERE schema = $1 ORDER BY name, arguments, oid");
+    let rows = client.query_typed(&sql, &[(&schema, Type::TEXT)]).await?;
+    Ok(rows.iter().map(object).collect())
+}
+
+/// Finds objects by part of their name. Exact matches come first, then matches at the start.
+pub async fn search(
+    client: &Client,
+    q: &str,
+    system: bool,
+    limit: u32,
+) -> Result<Vec<Object>, PgFail> {
+    let sql = format!(
+        "SELECT * FROM ({OBJECTS}) o
+         WHERE pg_catalog.strpos(pg_catalog.lower(name), pg_catalog.lower($1)) > 0
+           AND schema !~ '^pg_(toast|temp)' AND ($2 OR NOT {SYSTEM})
+         ORDER BY pg_catalog.lower(name) <> pg_catalog.lower($1),
+                  pg_catalog.strpos(pg_catalog.lower(name), pg_catalog.lower($1)) <> 1,
+                  pg_catalog.length(name), name, schema, arguments
+         LIMIT $3"
+    );
+    let limit = i64::from(limit);
+    let params: [(&(dyn tokio_postgres::types::ToSql + Sync), Type); 3] =
+        [(&q, Type::TEXT), (&system, Type::BOOL), (&limit, Type::INT8)];
+    let rows = client.query_typed(&sql, &params).await?;
+    Ok(rows.iter().map(object).collect())
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompletionTable {
+    pub name: String,
+    pub columns: Vec<String>,
+}
+
+pub async fn completion(client: &Client, schema: &str) -> Result<Vec<CompletionTable>, PgFail> {
+    let sql = "
+        SELECT c.relname::text,
+               ARRAY(SELECT a.attname::text FROM pg_catalog.pg_attribute a
+                     WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                     ORDER BY a.attnum)
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
+        ORDER BY 1";
+    let rows = client.query_typed(sql, &[(&schema, Type::NAME)]).await?;
+    Ok(rows.iter().map(|row| CompletionTable { name: row.get(0), columns: row.get(1) }).collect())
+}
+
+/// What editing a table's rows needs to know.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableMeta {
+    pub oid: u32,
+    pub schema: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub columns: Vec<ColumnMeta>,
+    /// In key order. Empty when there is no primary key.
+    pub primary_key: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnMeta {
+    pub name: String,
+    pub type_name: String,
+    pub nullable: bool,
+    pub default: Option<String>,
+    /// False for columns that Postgres always fills in itself.
+    pub writable: bool,
+}
+
+pub async fn table_meta(client: &Client, schema: &str, table: &str) -> Result<TableMeta, PgFail> {
+    let sql = "
+        SELECT c.oid, c.relkind::text,
+               ARRAY(SELECT a.attname::text
+                     FROM pg_catalog.pg_index i,
+                          pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, place)
+                     JOIN pg_catalog.pg_attribute a ON a.attnum = k.attnum
+                     WHERE i.indrelid = c.oid AND i.indisprimary AND a.attrelid = c.oid
+                       AND k.place <= i.indnkeyatts
+                     ORDER BY k.place)
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'f', 'v', 'm')";
+    let rows = client.query_typed(sql, &[(&schema, Type::NAME), (&table, Type::NAME)]).await?;
+    let Some(row) = rows.first() else {
+        let message = format!("The table {schema}.{table} was not found.");
+        return Err(PgFail::new(FailKind::Rejected, message));
+    };
+    let oid = row.get(0);
+    let columns = columns(client, oid).await?;
+    let meta = |column: Column| ColumnMeta {
+        writable: column.generated.is_empty() && column.identity != "a",
+        name: column.name,
+        type_name: column.type_name,
+        nullable: column.nullable,
+        default: column.default,
+    };
+    Ok(TableMeta {
+        oid,
+        schema: schema.to_owned(),
+        name: table.to_owned(),
+        kind: kind_name(row.get(1)),
+        primary_key: row.get(2),
+        columns: columns.into_iter().map(meta).collect(),
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Details {
+    pub oid: u32,
+    pub schema: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub comment: Option<String>,
+    pub columns: Vec<Column>,
+    pub indexes: Vec<Index>,
+    pub constraints: Vec<Constraint>,
+    pub triggers: Vec<Trigger>,
+    /// Absent for the few kinds that Postgres cannot describe.
+    pub ddl: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Column {
+    pub name: String,
+    pub type_name: String,
+    pub nullable: bool,
+    /// The default, or how the column is generated.
+    pub default: Option<String>,
+    pub comment: Option<String>,
+    /// `a` for always, `d` for by default, or empty.
+    pub identity: String,
+    /// `s` for stored, `v` for virtual, or empty.
+    pub generated: String,
+    #[serde(skip)]
+    pub quoted: String,
+    #[serde(skip)]
+    pub collation: Option<String>,
+    /// Whether the column is declared here and not only inherited.
+    #[serde(skip)]
+    pub local: bool,
+    /// The sequence that belongs to this column.
+    #[serde(skip)]
+    pub sequence: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Index {
+    pub name: String,
+    pub definition: String,
+    /// Whether another statement creates it: a constraint, or the parent table's index.
+    #[serde(skip)]
+    pub implied: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Constraint {
+    pub name: String,
+    pub kind: &'static str,
+    pub definition: String,
+    #[serde(skip)]
+    pub quoted: String,
+    #[serde(skip)]
+    pub local: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Trigger {
+    pub name: String,
+    pub definition: String,
+    #[serde(skip)]
+    pub local: bool,
+}
+
+pub(super) async fn columns(client: &Client, relation: u32) -> Result<Vec<Column>, PgFail> {
+    let sql = "
+        SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
+               pg_catalog.pg_get_expr(d.adbin, d.adrelid),
+               pg_catalog.col_description(a.attrelid, a.attnum),
+               a.attidentity::text, a.attgenerated::text, pg_catalog.quote_ident(a.attname),
+               CASE WHEN a.attcollation <> t.typcollation THEN
+                   (SELECT pg_catalog.format('%I.%I', n.nspname, o.collname)
+                    FROM pg_catalog.pg_collation o
+                    JOIN pg_catalog.pg_namespace n ON n.oid = o.collnamespace
+                    WHERE o.oid = a.attcollation) END,
+               a.attislocal,
+               (SELECT s.objid FROM pg_catalog.pg_depend s
+                JOIN pg_catalog.pg_class c ON c.oid = s.objid AND c.relkind = 'S'
+                WHERE s.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                  AND s.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                  AND s.refobjid = a.attrelid AND s.refobjsubid = a.attnum
+                  AND s.deptype IN ('a', 'i')
+                ORDER BY s.deptype DESC, s.objid LIMIT 1)
+        FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+        LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+        WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attnum";
+    let rows = client.query_typed(sql, &[(&relation, Type::OID)]).await?;
+    let column = |row: &Row| Column {
+        name: row.get(0),
+        type_name: row.get(1),
+        nullable: row.get(2),
+        default: row.get(3),
+        comment: row.get(4),
+        identity: row.get(5),
+        generated: row.get(6),
+        quoted: row.get(7),
+        collation: row.get(8),
+        local: row.get(9),
+        sequence: row.get(10),
+    };
+    Ok(rows.iter().map(column).collect())
+}
+
+async fn indexes(client: &Client, relation: u32) -> Result<Vec<Index>, PgFail> {
+    let sql = "
+        SELECT c.relname::text, pg_catalog.pg_get_indexdef(c.oid),
+               c.relispartition OR EXISTS (SELECT FROM pg_catalog.pg_constraint o
+                   WHERE o.conindid = c.oid AND o.conrelid = i.indrelid
+                     AND o.contype IN ('p', 'u', 'x'))
+        FROM pg_catalog.pg_index i
+        JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+        WHERE i.indrelid = $1
+        ORDER BY NOT i.indisprimary, 1";
+    let rows = client.query_typed(sql, &[(&relation, Type::OID)]).await?;
+    let index = |row: &Row| Index { name: row.get(0), definition: row.get(1), implied: row.get(2) };
+    Ok(rows.iter().map(index).collect())
+}
+
+async fn constraints(client: &Client, relation: u32) -> Result<Vec<Constraint>, PgFail> {
+    // NOT NULL is shown with its column. Newer versions also list it here, as 'n'.
+    let sql = "
+        SELECT conname::text, contype::text, pg_catalog.pg_get_constraintdef(oid, true),
+               pg_catalog.quote_ident(conname), conislocal AND conparentid = 0
+        FROM pg_catalog.pg_constraint
+        WHERE conrelid = $1 AND contype IN ('p', 'u', 'f', 'c', 'x')
+        ORDER BY pg_catalog.strpos('pufcx', contype::text), conname";
+    let rows = client.query_typed(sql, &[(&relation, Type::OID)]).await?;
+    let constraint = |row: &Row| Constraint {
+        name: row.get(0),
+        kind: match row.get(1) {
+            "p" => "primary key",
+            "u" => "unique",
+            "f" => "foreign key",
+            "x" => "exclusion",
+            _ => "check",
+        },
+        definition: row.get(2),
+        quoted: row.get(3),
+        local: row.get(4),
+    };
+    Ok(rows.iter().map(constraint).collect())
+}
+
+async fn triggers(client: &Client, relation: u32) -> Result<Vec<Trigger>, PgFail> {
+    let sql = "
+        SELECT tgname::text, pg_catalog.pg_get_triggerdef(oid), tgparentid = 0
+        FROM pg_catalog.pg_trigger
+        WHERE tgrelid = $1 AND NOT tgisinternal
+        ORDER BY tgname";
+    let rows = client.query_typed(sql, &[(&relation, Type::OID)]).await?;
+    let trigger =
+        |row: &Row| Trigger { name: row.get(0), definition: row.get(1), local: row.get(2) };
+    Ok(rows.iter().map(trigger).collect())
+}
+
+/// Describes one object. `None` means it no longer exists.
+pub async fn details(client: &Client, class: Class, oid: u32) -> Result<Option<Details>, PgFail> {
+    let table = match class {
+        Class::Relation => "pg_class",
+        Class::Function => "pg_proc",
+        Class::Type => "pg_type",
+    };
+    let sql = format!(
+        "SELECT schema, name, kind, pg_catalog.obj_description(oid, '{table}'),
+                pg_catalog.format('%I.%I', schema, name), arguments
+         FROM ({OBJECTS}) o
+         WHERE oid = $1 AND {}",
+        match class {
+            Class::Relation => "pg_catalog.length(kind) = 1",
+            Class::Function => "kind LIKE 'fn %'",
+            Class::Type => "kind = 'type'",
+        }
+    );
+    let rows = client.query_typed(&sql, &[(&oid, Type::OID)]).await?;
+    let Some(row) = rows.first() else { return Ok(None) };
+    let mut found = Details {
+        oid,
+        schema: row.get(0),
+        name: row.get(1),
+        kind: kind_name(row.get(2)),
+        comment: row.get(3),
+        columns: Vec::new(),
+        indexes: Vec::new(),
+        constraints: Vec::new(),
+        triggers: Vec::new(),
+        ddl: None,
+    };
+    let quoted: String = row.get(4);
+    if class == Class::Relation && found.kind != "sequence" {
+        (found.columns, found.indexes, found.constraints, found.triggers) = tokio::try_join!(
+            columns(client, oid),
+            indexes(client, oid),
+            constraints(client, oid),
+            triggers(client, oid),
+        )?;
+    }
+    found.ddl = match class {
+        Class::Relation if found.kind == "sequence" => {
+            Some(ddl::sequence(client, oid, &quoted).await?)
+        }
+        Class::Relation if found.kind.ends_with("view") => {
+            Some(ddl::view(client, &found, &quoted).await?)
+        }
+        Class::Relation => Some(ddl::table(client, &found, &quoted).await?),
+        Class::Function => ddl::function(client, &found).await?,
+        Class::Type => ddl::type_(client, oid, &quoted).await?,
+    };
+    if let (Some(ddl), Some(comment)) = (&mut found.ddl, &found.comment) {
+        let target = match row.get::<_, Option<String>>(5) {
+            Some(arguments) => format!("{quoted}({arguments})"),
+            None => quoted,
+        };
+        ddl.push_str(&ddl::comment(&found.kind.to_uppercase(), &target, comment));
+    }
+    Ok(Some(found))
+}

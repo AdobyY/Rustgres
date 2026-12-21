@@ -1,4 +1,5 @@
 pub mod auth;
+mod catalog;
 mod connections;
 mod files;
 mod tabs;
@@ -28,6 +29,11 @@ pub fn router(state: AppState) -> Router {
         .route("/connections/test", post(connections::test))
         .route("/connections/parse-url", post(connections::parse_url))
         .route("/connections/{id}", put(connections::update).delete(connections::delete))
+        .route("/connections/{id}/catalog/schemas", get(catalog::schemas))
+        .route("/connections/{id}/catalog/objects", get(catalog::objects))
+        .route("/connections/{id}/catalog/search", get(catalog::search))
+        .route("/connections/{id}/catalog/completion", get(catalog::completion))
+        .route("/connections/{id}/catalog/details", get(catalog::details))
         .route("/tabs", get(tabs::list))
         .route("/tabs/{id}", put(tabs::save).delete(tabs::delete))
         .route("/tabs/{id}/run", post(tabs::run))
