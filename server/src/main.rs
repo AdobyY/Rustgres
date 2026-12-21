@@ -1,4 +1,4 @@
-use rustgres::{AppState, config::Config, http::router};
+use rustgres::{AppState, config::Config, http::router, store::Store};
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
@@ -37,7 +37,8 @@ fn serve() -> ExitCode {
 
 async fn run(config: Config) -> Result<(), String> {
     let port = config.port;
-    let app = router(AppState { config: Arc::new(config) });
+    let store = Store::open(&config.data_dir, config.key).map_err(|e| e.to_string())?;
+    let app = router(AppState { config: Arc::new(config), store: Arc::new(store) });
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await
         .map_err(|e| format!("Cannot listen on port {port}: {e}"))?;
