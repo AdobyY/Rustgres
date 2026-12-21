@@ -8,6 +8,7 @@
   import Split from "./Split.svelte";
   import StatusBar from "./StatusBar.svelte";
   import TabBar from "./TabBar.svelte";
+  import TableView from "./TableView.svelte";
   import Tree from "./Tree.svelte";
 
   const tab = $derived(tabs.active);
@@ -39,7 +40,9 @@
   {#if tab}
     <main>
       <TabBar />
-      {#if tab.object}
+      {#if tab.table}
+        {#key tab.id}<TableView {tab} table={tab.table} />{/key}
+      {:else if tab.object}
         {#key tab.id}<Details connectionId={tab.connectionId} object={tab.object} />{/key}
       {:else}
         <Split

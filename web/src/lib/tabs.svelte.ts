@@ -5,11 +5,28 @@ import {
 import { app, ask, report } from "./app.svelte";
 import { catalog, type CatalogObject } from "./catalog.svelte";
 import { PAGE, PageCache } from "./grid/pages";
+import { hasRows, Table } from "./table.svelte";
 
 const SAVE_DELAY = 500;
 const PING_INTERVAL = 60_000;
 /** How often arriving rows are drawn. */
 const DRAW_INTERVAL = 50;
+
+/** What the grid on screen can do, for buttons and commands outside it. */
+export interface GridTools {
+  goToEnd: () => Promise<void>;
+  addRow: () => void;
+  deleteRows: () => void;
+  setNull: () => void;
+  undo: () => void;
+}
+
+/** Where the grid was when its tab was left. */
+export interface Place {
+  first: number;
+  cursor: { row: number; column: number };
+  widths: number[];
+}
 
 /** One statement's rows. */
 export class Result {
@@ -31,7 +48,8 @@ export class Result {
   /** Changes when rows arrive. */
   version = $state(0);
   /** Set by the grid that shows this result. */
-  goToEnd = $state.raw<() => Promise<void>>();
+  grid = $state.raw<GridTools>();
+  place?: Place;
   readonly pages: PageCache;
   /** Called when the run has sent all it will send of this result. */
   settle = () => {};
@@ -138,6 +156,8 @@ export class Tab {
   ms = $state<number>();
   /** Set when the tab shows an object from the schema tree instead of an editor. */
   readonly object?: CatalogObject;
+  /** Set when that object has rows. */
+  readonly table?: Table;
   /** Whether a statement changed the schema in a way others cannot see before COMMIT. */
   private schemaChanged = false;
 
@@ -153,6 +173,7 @@ export class Tab {
     this.revision = saved.revision;
     this.tx = saved.tx ?? "auto";
     this.object = saved.object;
+    if (saved.object && hasRows(saved.object)) this.table = new Table(() => this, saved.object);
   }
 
   edit(sql: string) {
@@ -205,6 +226,15 @@ export class Tab {
   /** Runs `script`. `base` is where it starts in the editor, or null when it did not come from there. */
   async run(script: string, base: number | null = null) {
     if (this.running || !script.trim()) return;
+    await this.execute("run", { script }, base);
+  }
+
+  /** Loads a table's rows. */
+  async browse(table: { schema: string; table: string; filter: string | null; sort: Table["sort"] }) {
+    if (!this.running) await this.execute("table", table, null);
+  }
+
+  private async execute(action: "run" | "table", body: object, base: number | null) {
     const hadTransaction = this.tx !== "auto";
     this.running = true;
     this.results = [];
@@ -228,10 +258,7 @@ export class Tab {
       this.pane = "messages";
     };
     try {
-      const reply = await request("POST", `/tabs/${this.id}/run`, {
-        connectionId: this.connectionId,
-        script,
-      });
+      const reply = await request("POST", `/tabs/${this.id}/${action}`, { connectionId: this.connectionId, ...body });
       for await (const event of readEvents(reply)) {
         if (Array.isArray(event)) {
           rows.push(event);
@@ -242,6 +269,12 @@ export class Tab {
           continue;
         }
         switch (event.type) {
+          case "table":
+            if (this.table) {
+              const { editable, reason, meta } = event;
+              Object.assign(this.table, { editable, reason, meta });
+            }
+            break;
           case "statement":
             sql = event.sql;
             this.schemaChanged ||= event.ddl;
@@ -251,7 +284,8 @@ export class Tab {
           case "columns":
             this.results.push(new Result(sql, this));
             result = this.results.at(-1)!;
-            result.columns = event.columns;
+            // An editable table's last column holds the version of each row, which is not shown.
+            result.columns = this.table?.editable ? event.columns.slice(0, -1) : event.columns;
             result.resultId = event.resultId;
             this.shown = result;
             this.pane = "result";
@@ -295,7 +329,7 @@ export class Tab {
     // A request that arrives before the statement starts has no effect, so repeat it.
     while (this.running) {
       await api("POST", `/tabs/${this.id}/cancel`);
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      for (let i = 0; i < 20 && this.running; i++) await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
 
@@ -390,6 +424,7 @@ class Tabs {
   }
 
   async close(tab: Tab) {
+    if (tab.table && !(await tab.table.mayDiscard("Closing the tab"))) return;
     if (tab.running || tab.tx !== "auto") {
       const sure = await ask({
         title: `Close ${tab.title}?`,
@@ -435,6 +470,10 @@ setInterval(() => {
 }, PING_INTERVAL);
 
 addEventListener("pagehide", () => tabs.saveAll(true));
+addEventListener("beforeunload", (event) => {
+  // Queries are saved. Changes to rows are not.
+  if (tabs.list.some((tab) => tab.table?.count)) event.preventDefault();
+});
 addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") tabs.saveAll();
 });

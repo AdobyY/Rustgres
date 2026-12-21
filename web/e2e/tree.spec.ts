@@ -75,6 +75,7 @@ test("details describe a table", async ({ workspace: page, backend }) => {
     comment on table orders is 'All orders'`);
   await refresh(page);
   await item(page, "orders").click();
+  await page.getByRole("tab", { name: "Details" }).click();
   const details = page.getByRole("region", { name: "Details" });
   await expect(details.getByRole("heading", { name: "orders" })).toBeVisible();
   await expect(details).toContainText("All orders");

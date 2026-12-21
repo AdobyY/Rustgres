@@ -1,0 +1,229 @@
+import { api, ApiFail, errorText, type Cell, type TableMeta } from "./api";
+import { ask } from "./app.svelte";
+import type { CatalogObject } from "./catalog.svelte";
+import type { Result, Tab } from "./tabs.svelte";
+
+export type Values = Record<string, string | null>;
+
+type Change =
+  | { type: "update"; key: string[]; xmin: string; set: Values }
+  | { type: "delete"; key: string[]; xmin: string }
+  | { type: "insert"; values: Values };
+
+export type RowState = "added" | "changed" | "removed" | undefined;
+
+/** Kinds of objects that have rows. */
+const ROWS = ["table", "foreign table", "view", "materialized view"];
+export const hasRows = (object: CatalogObject) => ROWS.includes(object.kind);
+
+/** The rows of one table, with changes that are not yet written. */
+export class Table {
+  view = $state<"data" | "details">("data");
+  meta = $state.raw<TableMeta>();
+  editable = $state(false);
+  /** Why rows cannot be edited. */
+  reason = $state<string | null>(null);
+  /** The filter in use, which may differ from the text being typed. */
+  filter = $state("");
+  sort = $state.raw<{ column: string; descending: boolean } | null>(null);
+
+  /** New rows, shown before the others. */
+  inserts = $state.raw<{ id: string; values: Values }[]>([]);
+  /** Updates and deletes by primary key. */
+  private staged = $state.raw<ReadonlyMap<string, Exclude<Change, { type: "insert" }>>>(new Map());
+
+  /** The statements under review. */
+  review = $state.raw<string[] | null>(null);
+  applying = $state(false);
+  /** The change that stopped the last attempt to apply. */
+  failed = $state.raw<{ id: string; index: number; message: string; error?: ApiFail } | null>(null);
+
+  constructor(
+    private readonly tab: () => Tab,
+    readonly object: CatalogObject,
+  ) {}
+
+  get count() {
+    return this.inserts.length + this.staged.size;
+  }
+
+  get countText() {
+    return `${this.count} ${this.count === 1 ? "change" : "changes"}`;
+  }
+
+  async load() {
+    this.discard();
+    await this.tab().browse({
+      schema: this.object.schema,
+      table: this.object.name,
+      filter: this.filter || null,
+      sort: this.sort,
+    });
+  }
+
+  /** Loads again, after asking about changes that would be lost. */
+  async reload(change: { filter?: string; sort?: Table["sort"] } = {}) {
+    if (!(await this.mayDiscard("Loading the rows again"))) return;
+    // A slow load must not keep the user from changing the filter.
+    await this.tab().cancel();
+    Object.assign(this, change);
+    await this.load();
+  }
+
+  async mayDiscard(action: string): Promise<boolean> {
+    if (!this.count) return true;
+    return ask({
+      title: `Discard ${this.countText}?`,
+      text: `${action} drops ${this.countText} to ${this.object.name} that you have not applied.`,
+      confirm: "Discard changes",
+    });
+  }
+
+  private discard() {
+    this.inserts = [];
+    this.staged = new Map();
+    this.review = null;
+    this.failed = null;
+  }
+
+  /** Sorts by a column: ascending, then descending, then not at all. */
+  nextSort(column: string) {
+    const now = this.sort?.column === column ? this.sort : null;
+    const sort = !now ? { column, descending: false } : now.descending ? null : { column, descending: true };
+    return this.reload({ sort });
+  }
+
+  column(index: number) {
+    return this.meta?.columns[index];
+  }
+
+  /** The row's primary key and version, or `null` while it is not loaded. */
+  private identity(result: Result, row: number): { id: string; key: string[]; xmin: string } | null {
+    const cells = result.row(row - this.inserts.length);
+    if (!cells || !this.meta) return null;
+    const { columns, primaryKey } = this.meta;
+    const key = primaryKey.map((name) => cells[columns.findIndex((c) => c.name === name)] as string);
+    return { id: JSON.stringify(key), key, xmin: cells[columns.length] as string };
+  }
+
+  private change(result: Result, row: number) {
+    const identity = this.identity(result, row);
+    return identity ? this.staged.get(identity.id) : undefined;
+  }
+
+  state(result: Result, row: number): RowState {
+    if (row < this.inserts.length) return "added";
+    if (!this.staged.size) return undefined;
+    const change = this.change(result, row);
+    return change && (change.type === "delete" ? "removed" : "changed");
+  }
+
+  /** Whether the last attempt to apply stopped at this row. */
+  isFailed(result: Result, row: number): boolean {
+    if (!this.failed) return false;
+    return this.failed.id === (this.inserts[row]?.id ?? this.identity(result, row)?.id);
+  }
+
+  /** The staged value of a cell. `undefined` means that it has none. */
+  value(result: Result, row: number, column: number): string | null | undefined {
+    const name = this.column(column)?.name;
+    if (name === undefined) return undefined;
+    if (row < this.inserts.length) return this.inserts[row]!.values[name];
+    if (!this.staged.size) return undefined;
+    const change = this.change(result, row);
+    return change?.type === "update" ? change.set[name] : undefined;
+  }
+
+  /** Stages a new value. `original` is what the database holds. */
+  set(result: Result, row: number, column: number, value: string | null, original: Cell | undefined) {
+    const { name } = this.column(column)!;
+    if (row < this.inserts.length) {
+      this.inserts = this.inserts.map((insert, i) =>
+        i === row ? { ...insert, values: { ...insert.values, [name]: value } } : insert,
+      );
+      return;
+    }
+    const identity = this.identity(result, row);
+    if (!identity) return;
+    const { id, key, xmin } = identity;
+    const change = this.staged.get(id);
+    const set = { ...(change?.type === "update" ? change.set : {}), [name]: value };
+    if (value === original) delete set[name];
+    this.stage(id, Object.keys(set).length ? { type: "update", key, xmin, set } : undefined);
+  }
+
+  private stage(id: string, change?: Exclude<Change, { type: "insert" }>) {
+    const staged = new Map(this.staged);
+    if (change) staged.set(id, change);
+    else staged.delete(id);
+    this.staged = staged;
+    if (this.failed?.id === id) this.failed = null;
+  }
+
+  add() {
+    this.inserts = [...this.inserts, { id: crypto.randomUUID(), values: {} }];
+  }
+
+  remove(result: Result, first: number, last: number) {
+    const inserts = this.inserts.length;
+    for (let row = Math.max(first, inserts); row <= last; row++) {
+      const identity = this.identity(result, row);
+      if (identity) this.stage(identity.id, { type: "delete", key: identity.key, xmin: identity.xmin });
+    }
+    if (first < inserts) this.inserts = this.inserts.filter((_, i) => i < first || i > last);
+  }
+
+  /** Undoes the change to a cell, or to its whole row when the cell itself has none. */
+  undo(result: Result, row: number, column: number) {
+    if (row < this.inserts.length) {
+      this.inserts = this.inserts.filter((_, i) => i !== row);
+      return;
+    }
+    const identity = this.identity(result, row);
+    const change = identity && this.staged.get(identity.id);
+    if (!change) return;
+    const name = this.column(column)?.name ?? "";
+    if (change.type === "update" && name in change.set && Object.keys(change.set).length > 1) {
+      const { [name]: _, ...set } = change.set;
+      this.stage(identity.id, { ...change, set });
+    } else this.stage(identity.id);
+  }
+
+  /** Deletes come first, so that a new row may take a deleted row's place. */
+  private list(): { id: string; change: Change }[] {
+    const staged = [...this.staged].map(([id, change]) => ({ id, change }));
+    return [
+      ...staged.filter(({ change }) => change.type === "delete"),
+      ...staged.filter(({ change }) => change.type === "update"),
+      ...this.inserts.map(({ id, values }) => ({ id, change: { type: "insert" as const, values } })),
+    ];
+  }
+
+  private body() {
+    const { schema, name: table } = this.object;
+    const changes = this.list().map(({ change }) => change);
+    return { connectionId: this.tab().connectionId, schema, table, changes };
+  }
+
+  async preview() {
+    const { sql } = await api<{ sql: string[] }>("POST", `/tabs/${this.tab().id}/edits/preview`, this.body());
+    this.review = sql;
+    this.failed = null;
+  }
+
+  async apply() {
+    this.applying = true;
+    const list = this.list();
+    try {
+      await api("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), sql: this.review });
+    } catch (e) {
+      const index = (e instanceof ApiFail && (e.body as { index?: number } | undefined)?.index) ?? -1;
+      const id = typeof index === "number" ? (list[index]?.id ?? "") : "";
+      this.failed = { id, index: Number(index), message: errorText(e), error: e instanceof ApiFail ? e : undefined };
+      return;
+    } finally {
+      this.applying = false;
+    }
+    await this.load();
+  }
+}

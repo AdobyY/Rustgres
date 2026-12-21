@@ -29,7 +29,7 @@
     <button onclick={() => report(tab.cancel())}>Cancel <kbd>Esc</kbd></button>
   {:else}
     {#if canGoToEnd}
-      <button onclick={() => report(tab.shown!.goToEnd?.() ?? Promise.resolve())}>Go to end</button>
+      <button onclick={() => report(tab.shown!.grid?.goToEnd() ?? Promise.resolve())}>Go to end</button>
     {/if}
     {#if tab.tx === "open"}
       <button onclick={() => report(tab.run("commit"))}>Commit</button>

@@ -5,10 +5,18 @@
   import { PAGE } from "../lib/grid/pages";
   import { isScaled, ROW_HEIGHT, rowAt, scrollFor, trackHeight } from "../lib/grid/scroll";
   import { cellText, copyText, isNumeric, toTsv } from "../lib/grid/text";
+  import type { Table } from "../lib/table.svelte";
   import type { Result, Tab } from "../lib/tabs.svelte";
+  import CellEditor from "./CellEditor.svelte";
   import CellView from "./CellView.svelte";
 
-  let { tab, result }: { tab: Tab; result: Result } = $props();
+  interface Props {
+    tab: Tab;
+    result: Result;
+    /** Set when the rows come from a table tab, which can sort and may edit them. */
+    table?: Table;
+  }
+  let { tab, result, table }: Props = $props();
 
   const HEAD = 30;
   const GUTTER = 64;
@@ -21,22 +29,29 @@
   let width = $state(0);
   let scrollLeft = $state(0);
   /** The first visible row, with a fraction. */
-  let first = $state(0);
+  // svelte-ignore state_referenced_locally
+  let first = $state(result.place?.first ?? 0);
   /** Where scrolling was last set from code, to tell those events from the user's. */
   let expected = NaN;
 
-  let cursor = $state({ row: 0, column: 0 });
-  let anchor = $state({ row: 0, column: 0 });
+  // svelte-ignore state_referenced_locally
+  let cursor = $state(result.place?.cursor ?? { row: 0, column: 0 });
+  // svelte-ignore state_referenced_locally
+  let anchor = $state({ ...cursor });
+  let editing = $state<{ value: string | null; typed?: string } | null>(null);
   let opened = $state<{ column: string; typeName: string; value: string | null; incomplete: boolean } | null>(null);
 
-  const total = $derived(result.total ?? result.known);
+  const editable = $derived(!!table?.editable);
+  /** New rows come before the rows of the result. */
+  const lead = $derived(table?.inserts.length ?? 0);
+  const total = $derived((result.total ?? result.known) + lead);
   /** Until the end is known, one more page leaves room to scroll on. */
-  const tracked = $derived(result.total ?? result.known + (result.canPage ? PAGE : 0));
+  const tracked = $derived(result.total === undefined && result.canPage ? total + PAGE : total);
   const viewport = $derived(Math.max(0, height - HEAD));
   const scaled = $derived(isScaled(tracked));
 
   // svelte-ignore state_referenced_locally
-  let widths = $state(measure());
+  let widths = $state(result.place?.widths ?? measure());
   const lefts = $derived.by(() => {
     let left = GUTTER;
     const edges = widths.map((w) => (left += w) - w);
@@ -52,7 +67,7 @@
   }
 
   // svelte-ignore state_referenced_locally
-  let measured = result.rows.length;
+  let measured = result.place ? Infinity : result.rows.length;
   $effect(() => {
     // Column widths follow the first 100 rows as they arrive, then stay put.
     if (measured >= 100 || result.rows.length <= measured) return;
@@ -73,8 +88,8 @@
 
   $effect(() => {
     if (visibleRows.length && result.canPage) {
-      const from = visibleRows[0]!;
-      const to = Math.max(from, Math.min(visibleRows.at(-1)!, tracked - 1));
+      const from = Math.max(0, visibleRows[0]! - lead);
+      const to = Math.max(from, visibleRows.at(-1)! - lead);
       untrack(() => result.pages.ensure(from, to));
     }
   });
@@ -105,8 +120,12 @@
 
   onMount(() => {
     box.addEventListener("wheel", wheel, { passive: false });
-    result.goToEnd = () => goToEnd();
-    return () => (result.goToEnd = undefined);
+    result.grid = { goToEnd: () => goToEnd(), addRow, deleteRows, setNull, undo };
+    if (result.place) void scrollTo(first);
+    return () => {
+      result.grid = undefined;
+      result.place = { first, cursor: { ...cursor }, widths: [...widths] };
+    };
   });
 
   async function goToEnd(column = cursor.column) {
@@ -137,6 +156,11 @@
     const page = Math.max(1, Math.floor(viewport / ROW_HEIGHT) - 1);
     const extend = event.shiftKey;
     const key = event.key;
+    if (editable && change(event)) return event.preventDefault();
+    if (table && event.altKey && (key === "ArrowUp" || key === "ArrowDown")) {
+      event.preventDefault();
+      return sortBy(column, key === "ArrowDown");
+    }
     if (control && key.toLowerCase() === "c") report(copy());
     else if (control && key === "End") report(goToEnd(result.columns.length - 1));
     else if (control && key === "Home") move(0, 0, extend);
@@ -148,9 +172,109 @@
     else if (key === "PageDown") move(row + page, column, extend);
     else if (key === "Home") move(row, 0, extend);
     else if (key === "End") move(row, result.columns.length - 1, extend);
-    else if (key === "Enter") report(open());
+    else if (key === "Enter" || key === " ") report(open());
     else return;
     event.preventDefault();
+  }
+
+  /** Keys that edit. Returns whether the key was one of them. */
+  function change(event: KeyboardEvent): boolean {
+    const { key } = event;
+    const control = event.ctrlKey || event.metaKey;
+    if (control && key === "Backspace") setNull();
+    else if (control && key === "Delete") deleteRows();
+    else if (control && key.toLowerCase() === "z") undo();
+    else if (control || event.altKey) return false;
+    else if (key === "Enter" || key === "F2") report(edit());
+    else if (key.length === 1 && key !== " ") report(edit(key));
+    else return false;
+    return true;
+  }
+
+  function sortBy(column: number, descending?: boolean) {
+    const name = result.columns[column]!.name;
+    const same = table!.sort?.column === name && table!.sort.descending === descending;
+    if (descending === undefined) report(table!.nextSort(name));
+    else report(table!.reload({ sort: same ? null : { column: name, descending } }));
+  }
+
+  /** Whether this column may be written. Says so when it may not. */
+  function writable(column: number): boolean {
+    const meta = table?.column(column);
+    if (meta?.writable) return true;
+    app.notice = `Postgres sets the column ${meta?.name} itself.`;
+    return false;
+  }
+
+  /** Follows the version, because rows arrive after they are first drawn. */
+  const rowState = (row: number) => (void result.version, table?.state(result, row));
+
+  /** The value in the database. */
+  const stored = (row: number, column: number) => (row < lead ? undefined : result.row(row - lead)?.[column]);
+
+  async function edit(typed?: string) {
+    const { row, column } = cursor;
+    if (!total || table!.state(result, row) === "removed" || !writable(column)) return;
+    if (row >= lead && !result.row(row - lead)) return;
+    if (typed !== undefined) {
+      editing = { value: null, typed };
+      return;
+    }
+    const { value, incomplete } = await fullValue(row, column);
+    if (incomplete) app.notice = "This value cannot be read in full any more. Reload the table to edit it.";
+    else if (cursor.row === row && cursor.column === column) editing = { value };
+  }
+
+  function edited(value: string | undefined, to: "down" | "right" | "left" | "stay") {
+    const { row, column } = cursor;
+    editing = null;
+    if (value !== undefined) table!.set(result, row, column, value, stored(row, column));
+    if (to === "down" && row + 1 < total && row >= lead) move(row + 1, column, false);
+    if (to === "right") move(row, column + 1, false);
+    if (to === "left") move(row, column - 1, false);
+    if (to !== "stay") box.focus();
+    // Keep the focus where a click moved it, but do not lose it with the editor.
+    else if (document.activeElement === document.body) box.focus();
+  }
+
+  function setNull() {
+    if (!total) return;
+    for (let row = selection.top; row <= selection.bottom; row++) {
+      if (table!.state(result, row) === "removed") continue;
+      for (let column = selection.left; column <= selection.right; column++) {
+        if (!writable(column)) return;
+        table!.set(result, row, column, null, stored(row, column));
+      }
+    }
+    box.focus();
+  }
+
+  function addRow() {
+    table!.add();
+    const column = table!.meta!.columns.findIndex((c) => c.writable);
+    void tick().then(() => {
+      move(lead - 1, Math.max(0, column), false);
+      box.focus();
+    });
+  }
+
+  function deleteRows() {
+    if (!total) return;
+    table!.remove(result, selection.top, selection.bottom);
+    stay();
+  }
+
+  function undo() {
+    table!.undo(result, cursor.row, cursor.column);
+    stay();
+  }
+
+  /** Keeps the cursor on a row that exists. */
+  function stay() {
+    void tick().then(() => {
+      if (total) move(cursor.row, cursor.column, false);
+      box.focus();
+    });
   }
 
   const selection = $derived({
@@ -163,19 +287,21 @@
     row >= selection.top && row <= selection.bottom && column >= selection.left && column <= selection.right;
 
   async function fullValue(row: number, column: number): Promise<{ value: string | null; incomplete: boolean }> {
-    const cell = result.row(row)?.[column] ?? null;
+    const staged = table?.value(result, row, column);
+    if (staged !== undefined) return { value: staged, incomplete: false };
+    const cell = stored(row, column) ?? null;
     if (cell === null || typeof cell === "string") return { value: cell, incomplete: false };
     if (!result.canOpenCells) return { value: cell.short, incomplete: true };
     const { value } = await api<{ value: string | null }>(
       "GET",
-      `/tabs/${tab.id}/results/${result.resultId}/cell?row=${row}&column=${column}`,
+      `/tabs/${tab.id}/results/${result.resultId}/cell?row=${row - lead}&column=${column}`,
     );
     return { value, incomplete: false };
   }
 
   async function open() {
     const column = result.columns[cursor.column];
-    if (!column || !result.row(cursor.row)) return;
+    if (!column || (cursor.row >= lead && !result.row(cursor.row - lead))) return;
     opened = { column: column.name, typeName: column.typeName, ...(await fullValue(cursor.row, cursor.column)) };
   }
 
@@ -191,8 +317,11 @@
       return;
     }
     const rows: Cell[][] = [];
-    if (result.canPage) await result.pages.fetch(top, bottom);
-    for (let row = top; row <= bottom; row++) rows.push((result.row(row) ?? []).slice(left, right + 1));
+    if (result.canPage && bottom >= lead) await result.pages.fetch(Math.max(0, top - lead), bottom - lead);
+    for (let row = top; row <= bottom; row++) {
+      const columns = range(left, right + 1);
+      rows.push(columns.map((column) => table?.value(result, row, column) ?? stored(row, column) ?? null));
+    }
     if (rows.flat().some((cell) => cell !== null && typeof cell === "object")) {
       app.notice = "Long values were copied only in part. Copy them one at a time, or export the result.";
     }
@@ -201,6 +330,8 @@
 
   function press(event: PointerEvent, row: number, column: number) {
     if (event.button !== 0) return;
+    // Leaving the editor keeps its value, so do that before the cursor moves.
+    box.focus();
     move(row, column, event.shiftKey);
   }
 
@@ -224,7 +355,7 @@
   {#if result.expired}
     <div class="banner" role="status">
       <span>This result is closed, so no more rows can be loaded.</span>
-      <button onclick={() => report(tab.run(result.sql))}>Run again</button>
+      <button onclick={() => report(table ? table.reload() : tab.run(result.sql))}>Run again</button>
     </div>
   {/if}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -246,17 +377,25 @@
     <div class="head" role="row" aria-rowindex={1} style:width="{lefts.at(-1)}px">
       <span class="number" role="columnheader" aria-label="Row number"></span>
       {#each visibleColumns as i (i)}
+        <!-- The grid handles the keys: Alt+Up and Alt+Down sort. -->
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
         <span
           class={["cell", { right: isNumeric(result.columns[i]!.typeName) }]}
           role="columnheader"
           aria-colindex={i + 2}
+          aria-sort={table?.sort?.column === result.columns[i]!.name
+            ? table.sort.descending ? "descending" : "ascending"
+            : undefined}
+          onclick={() => table && sortBy(i)}
           style:left="{lefts[i]}px"
           style:width="{widths[i]}px"
-          title="{result.columns[i]!.name} ({result.columns[i]!.typeName})"
+          title="{result.columns[i]!.name} ({result.columns[i]!.typeName}){table ? ". Click to sort, or press Alt+Up or Alt+Down." : ""}"
         >
           <span class="name">{result.columns[i]!.name}</span>
+          {#if table?.sort?.column === result.columns[i]!.name}<span aria-hidden="true">{table.sort.descending ? "↓" : "↑"}</span>{/if}
           <span class="type">{result.columns[i]!.typeName}</span>
-          <span class="resize" aria-hidden="true" onpointerdown={(event) => resize(event, i)}></span>
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+          <span class="resize" aria-hidden="true" onclick={(event) => event.stopPropagation()} onpointerdown={(event) => resize(event, i)}></span>
         </span>
       {/each}
     </div>
@@ -264,27 +403,40 @@
       {#each visibleRows as r (r)}
         {@render line(r)}
       {/each}
+      {#if editing}
+        {#key editing}
+          <CellEditor
+            {...editing}
+            left={lefts[cursor.column]!}
+            top={top + (cursor.row - first) * ROW_HEIGHT}
+            width={widths[cursor.column]!}
+            done={edited}
+          />
+        {/key}
+      {/if}
     </div>
   </div>
 </div>
 
 {#snippet line(r: number)}
+  <!-- The version makes rows appear when their page arrives. -->
+  {const state = $derived(rowState(r))}
   <div
-    class={["row", { odd: r % 2 }]}
+    class={["row", state, { odd: r % 2, failed: table?.isFailed(result, r) }]}
     role="row"
     aria-rowindex={r + 2}
     style:top="{top + (r - first) * ROW_HEIGHT}px"
     style:width="{lefts.at(-1)}px"
   >
-    <span class="number" role="rowheader">{r < total ? (r + 1).toLocaleString("en") : ""}</span>
+    <span class="number" role="rowheader">{state ? { added: "new", changed: "edited", removed: "deleted" }[state] : r < total ? (r - lead + 1).toLocaleString("en") : ""}</span>
     {#each visibleColumns as i (i)}
-      <!-- The version makes rows appear when their page arrives. -->
-      {@render value(r, i, (void result.version, result.row(r)?.[i]))}
+      {@render value(r, i, (void result.version, stored(r, i)), table?.value(result, r, i))}
     {/each}
   </div>
 {/snippet}
 
-{#snippet value(r: number, i: number, cell: Cell | undefined)}
+{#snippet value(r: number, i: number, original: Cell | undefined, staged: string | null | undefined)}
+  {const cell = $derived(staged === undefined ? original : staged)}
   <!-- The grid itself handles keys for its cells. -->
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
   <span
@@ -292,7 +444,9 @@
     class={["cell", {
       right: isNumeric(result.columns[i]!.typeName),
       null: cell === null,
-      loading: cell === undefined,
+      loading: cell === undefined && r >= lead,
+      default: cell === undefined && r < lead,
+      changed: staged !== undefined,
       selected: isSelected(r, i),
       active: cursor.row === r && cursor.column === i,
     }]}
@@ -303,7 +457,7 @@
     style:width="{widths[i]}px"
     onpointerdown={(event) => press(event, r, i)}
     onpointerenter={(event) => event.buttons === 1 && move(r, i, true)}
-    ondblclick={() => report(open())}>{cell === null ? "NULL" : cell === undefined ? "" : cellText(cell).slice(0, 300)}</span
+    ondblclick={() => report(editable ? edit() : open())}>{cell === null ? "NULL" : cell === undefined ? (r < lead ? "default" : "") : cellText(cell).slice(0, 300)}</span
   >
 {/snippet}
 
@@ -323,6 +477,13 @@
   .number { position: sticky; left: 0; z-index: 1; display: inline-block; width: 64px; height: 100%; padding-right: 8px; border-right: 1px solid var(--border); background: var(--surface); color: var(--muted); font-size: 12px; text-align: right; vertical-align: top; }
   .cell { position: absolute; top: 0; height: 100%; padding: 0 8px; overflow: hidden; border-right: 1px solid color-mix(in srgb, var(--border) 45%, transparent); text-overflow: ellipsis; white-space: nowrap; }
   .right { text-align: right; }
+  .default { color: var(--muted); }
+  .added { background: var(--added); }
+  .changed .cell.changed { background: var(--changed); }
+  .removed { background: var(--removed) !important; }
+  .removed .cell { text-decoration: line-through; }
+  .failed { outline: 2px solid var(--danger); outline-offset: -2px; }
+  [role="columnheader"][aria-colindex] { user-select: none; }
   .null { color: var(--muted); font-style: italic; }
   .loading::before { content: ""; display: inline-block; width: 60%; height: 8px; border-radius: 4px; background: var(--raised); }
   .selected { background: var(--selected); }

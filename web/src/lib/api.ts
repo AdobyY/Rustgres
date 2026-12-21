@@ -20,6 +20,7 @@ export interface Column {
 }
 
 export type StreamEvent =
+  | { type: "table"; editable: boolean; reason: string | null; meta: TableMeta }
   | { type: "statement"; index: number; start: number; end: number; sql: string; ddl: boolean }
   | { type: "columns"; index: number; resultId?: number; columns: Column[] }
   | { type: "done"; index: number; rows: number; ms: number; end: End; open: boolean }
@@ -126,4 +127,13 @@ export async function* readEvents(response: Response): AsyncGenerator<StreamItem
 
 export function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/** What a table tab needs to know about its table. */
+export interface TableMeta {
+  schema: string;
+  name: string;
+  kind: string;
+  columns: { name: string; typeName: string; nullable: boolean; default: string | null; writable: boolean }[];
+  primaryKey: string[];
 }

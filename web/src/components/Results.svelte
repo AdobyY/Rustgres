@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { report } from "../lib/app.svelte";
   import type { Tab } from "../lib/tabs.svelte";
+  import Failure from "./Failure.svelte";
   import Grid from "./Grid.svelte";
 
   let { tab }: { tab: Tab } = $props();
@@ -33,15 +33,7 @@
     <div class="messages">
       {#each tab.messages as message, i (i)}
         {#if message.error}
-          <div role="alert">
-            <p class="error">{message.text}</p>
-            {#if message.error.detail}<p>{message.error.detail}</p>{/if}
-            {#if message.error.hint}<p>Hint: {message.error.hint}</p>{/if}
-            {#if message.error.sqlstate}<p class="muted">SQLSTATE {message.error.sqlstate}</p>{/if}
-            {#if message.error.kind === "connection" || message.error.kind === "refused"}
-              <button onclick={() => report(tab.reconnect())}>Reconnect</button>
-            {/if}
-          </div>
+          <Failure {tab} text={message.text} error={message.error} />
         {:else}
           <p class={{ warning: message.kind === "notice" }}>{message.text}</p>
         {/if}
@@ -61,5 +53,4 @@
   .messages p { white-space: pre-wrap; }
   .messages > * + * { margin-top: 4px; }
   .warning { color: var(--warning-text); }
-  .messages button { margin-top: 8px; font-family: var(--sans); }
 </style>
