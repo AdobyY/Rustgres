@@ -1,7 +1,7 @@
 //! What a running script reports to the browser, one JSON value per line.
 
 use super::catalog::TableMeta;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio_postgres::{
     error::{ErrorPosition, SqlState},
     types::{Kind, Type},
@@ -73,7 +73,7 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ColumnInfo {
     pub name: String,
@@ -90,7 +90,7 @@ impl ColumnInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Cell {
     Null,

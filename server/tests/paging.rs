@@ -106,6 +106,47 @@ async fn new_run_expires_old_result() {
     .await;
 }
 
+/// Postgres works out a cursor's rows again when it moves back, unless told to keep them.
+#[tokio::test]
+async fn functions_run_once_for_each_row() {
+    both(|db| async move {
+        let s = db.session().await;
+        run(
+            &s,
+            r#"create sequence calls; create schema "Odd s";
+               create function "Odd s"."Side Effect"(n int) returns int language plpgsql
+                   as 'begin perform nextval(''public.calls''); return n; end';
+               create view chance as select g, random() as r from generate_series(1, 1200) g"#,
+        )
+        .await
+        .ok();
+        for sql in [
+            "select g, random() from generate_series(1, 1200) g",
+            "select * from chance -- a view hides the function",
+            "values (1, random()), (2, random())",
+            "select 1 a, 2 a, 'x', gen_random_uuid() from generate_series(1, 1200) order by 4 desc",
+        ] {
+            let first = run(&s, sql).await.ok();
+            if first.one("done")["open"] == true {
+                let id = result_id(&first);
+                rows(&s, id, 500).await.ok();
+                assert_eq!(rows(&s, id, 0).await.ok().rows(), first.rows(), "{sql}");
+            }
+        }
+        let sql = r#"select "Odd s"."Side Effect"(g) from generate_series(1, 1200) g"#;
+        let id = result_id(&run(&s, sql).await.ok());
+        assert_eq!(s.count(id).await.unwrap(), 1200);
+        rows(&s, id, 0).await.ok();
+        let calls = run(&s, "select last_value from calls").await.ok();
+        assert_eq!(calls.rows()[0][0], "1200");
+
+        // Errors found while planning are still reported once, and leave the session usable.
+        assert_eq!(run(&s, "select 1 / 0").await.one("failed")["error"]["sqlstate"], "22012");
+        run(&s, "select 1").await.ok();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn paging_works_inside_a_user_transaction() {
     both(|db| async move {

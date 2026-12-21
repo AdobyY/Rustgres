@@ -6,8 +6,9 @@ use crate::{
         catalog::{self, TableMeta},
         connect::ConnConfig,
         edit::{self, ApplyFail, Change, Sort},
-        event::{Event, Tx},
-        session::Session,
+        event::{Cell, ColumnInfo, Event, Tx},
+        export::{Encoder, Format},
+        session::{Exported, Session},
     },
     store::{EditorTab, HistoryItem, SaveTab, Store},
 };
@@ -153,7 +154,7 @@ pub async fn table(
     tokio::spawn(async move {
         let event = Event::Table { editable, reason, meta: Box::new(meta) };
         if sender.send(event).await.is_ok() {
-            session.browse(sql, sender).await;
+            session.browse(sql, usize::from(editable), sender).await;
         }
     });
     Ok(stream(receiver, None))
@@ -282,6 +283,94 @@ pub async fn cell(
 ) -> Result<Json<Value>> {
     let value = session(&app, &id)?.cell(result, at.row, at.column).await?;
     Ok(Json(json!({ "value": value })))
+}
+
+#[derive(Deserialize)]
+pub struct Export {
+    format: Format,
+    /// Chosen by the browser, to ask how the export ended.
+    key: String,
+    /// The file name, without its extension.
+    name: String,
+}
+
+pub async fn export(
+    State(app): State<AppState>,
+    Path((id, result)): Path<(String, u64)>,
+    Query(query): Query<Export>,
+) -> Result<Response> {
+    let session = session(&app, &id)?;
+    let (sender, mut receiver) = mpsc::channel(4);
+    let format = query.format;
+    tokio::spawn(async move { session.export(result, format, query.key, sender).await });
+    // A failure before the first part can still be reported as one.
+    let first = match receiver.recv().await {
+        Some(Ok(part)) => Ok(part),
+        Some(Err(e)) => {
+            let status = StatusCode::UNPROCESSABLE_ENTITY;
+            return Err(ApiError::new(status, "export_failed", e.to_string()));
+        }
+        None => return Err(ApiError::internal("The export stopped.")),
+    };
+    let rest = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|part| (part, receiver))
+    });
+    let parts = futures_util::StreamExt::chain(futures_util::stream::iter([first]), rest);
+    Ok((attachment(format, &query.name), Body::from_stream(parts)).into_response())
+}
+
+/// Waits for an export to end, and says how.
+pub async fn export_end(
+    State(app): State<AppState>,
+    Path((id, key)): Path<(String, String)>,
+) -> Result<Json<Option<Exported>>> {
+    Ok(Json(session(&app, &id)?.export_end(&key).await))
+}
+
+/// Direct results are held only by the browser, which sends them back to be written.
+pub const EXPORT_BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+#[derive(Deserialize)]
+pub struct ExportRows {
+    format: Format,
+    name: String,
+    columns: Vec<ColumnInfo>,
+    rows: Vec<Vec<Cell>>,
+}
+
+pub async fn export_rows(Json(body): Json<ExportRows>) -> Response {
+    let mut encoder = Encoder::new(body.format, &body.columns);
+    let mut file = encoder.head();
+    for row in &body.rows {
+        let text = |cell: &'_ Cell| match cell {
+            Cell::Null => None,
+            Cell::Text(text) | Cell::Shortened { short: text, .. } => Some(text.clone()),
+        };
+        let values: Vec<Option<String>> = row.iter().map(text).collect();
+        let values: Vec<Option<&str>> = values.iter().map(Option::as_deref).collect();
+        file.extend(encoder.row(&values));
+    }
+    file.extend(encoder.tail());
+    (attachment(body.format, &body.name), file).into_response()
+}
+
+/// Headers that make the browser save the reply as a file.
+fn attachment(format: Format, name: &str) -> [(header::HeaderName, String); 2] {
+    let unsafe_in_names = |c: char| c.is_control() || "\"\\/:*?<>|%".contains(c);
+    let name = name.replace(unsafe_in_names, "_");
+    let extension = format.extension();
+    let plain = name.replace(|c: char| !c.is_ascii(), "_");
+    let encoded: String = name
+        .bytes()
+        .map(|b| match b {
+            b if b.is_ascii_alphanumeric() || b"-._".contains(&b) => (b as char).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect();
+    let value = format!(
+        "attachment; filename=\"{plain}.{extension}\"; filename*=UTF-8''{encoded}.{extension}"
+    );
+    [(header::CONTENT_TYPE, format.content_type().into()), (header::CONTENT_DISPOSITION, value)]
 }
 
 pub async fn cancel(State(app): State<AppState>, Path(id): Path<String>) -> Result<StatusCode> {

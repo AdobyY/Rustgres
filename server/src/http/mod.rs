@@ -47,6 +47,12 @@ pub fn router(state: AppState) -> Router {
         .route("/tabs/{id}/results/{result}/rows", get(tabs::rows))
         .route("/tabs/{id}/results/{result}/count", get(tabs::count))
         .route("/tabs/{id}/results/{result}/cell", get(tabs::cell))
+        .route("/tabs/{id}/results/{result}/export", get(tabs::export))
+        .route("/tabs/{id}/exports/{key}", get(tabs::export_end))
+        .route(
+            "/export",
+            post(tabs::export_rows).layer(DefaultBodyLimit::max(tabs::EXPORT_BODY_LIMIT)),
+        )
         .route("/ping", post(tabs::ping))
         .route("/history", get(tabs::history).delete(tabs::clear_history))
         .route("/settings/{name}", get(tabs::setting).put(tabs::set_setting))

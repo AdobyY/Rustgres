@@ -6,10 +6,13 @@ use super::{
     connect::{ConnConfig, Connected},
     edit::ApplyFail,
     event::{Cell, ColumnInfo, End, Event, FailKind, LONG_VALUES, PgFail, Tx, char_position},
+    export::{Encoder, Format},
 };
 use crate::sql::{self, Kind, Statement};
 use futures_util::StreamExt;
+use serde::Serialize;
 use std::{
+    collections::HashMap,
     pin::pin,
     sync::{
         Arc, Mutex as SyncMutex, PoisonError,
@@ -17,9 +20,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio_postgres::{
-    CancelToken, Client, SimpleQueryMessage, SimpleQueryRow, SimpleQueryStream, error::SqlState,
+    CancelToken, Client, Row, SimpleQueryMessage, SimpleQueryRow, SimpleQueryStream,
+    error::SqlState, types::Type,
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -27,6 +31,9 @@ pub const PAGE: u64 = 500;
 /// Postgres finishes a whole `FETCH` before sending any of it. Reading a page in growing steps
 /// shows the first rows of a slow query early.
 const PAGE_STEPS: [u64; 3] = [10, 90, 400];
+/// Rows an export asks for at a time, and the size of the parts it sends.
+const EXPORT_BATCH: u64 = 2000;
+const EXPORT_PART: usize = 64 * 1024;
 const DIRECT_LIMIT: u64 = 10_000;
 const CURSOR: &str = "rustgres_c";
 
@@ -45,6 +52,8 @@ const DISCARD_REST: &str = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET 
 static NEXT_RESULT: AtomicU64 = AtomicU64::new(1);
 
 type Out = mpsc::Sender<Event>;
+/// Parts of an exported file.
+pub type Parts = mpsc::Sender<std::io::Result<Vec<u8>>>;
 
 /// Why work stopped early.
 enum Stop {
@@ -66,12 +75,16 @@ pub struct Session {
     lost: Arc<SyncMutex<Option<PgFail>>>,
     tx: SyncMutex<Tx>,
     reopened: AtomicBool,
+    /// Exports that are running, or whose end nobody has asked for.
+    exports: Exports,
     state: Mutex<State>,
 }
 
 struct State {
     cursor: Option<Cursor>,
     notices: mpsc::Receiver<Event>,
+    /// How many of the last columns the running query adds for Rustgres's own use.
+    hidden: usize,
 }
 
 struct Cursor {
@@ -80,7 +93,18 @@ struct Cursor {
     last_used: Instant,
     /// Whether Rustgres opened the transaction that holds the cursor.
     owns_tx: bool,
+    /// What an export contains. Rows may have further columns, which it leaves out.
+    columns: Vec<ColumnInfo>,
 }
+
+/// How an export ended.
+#[derive(Debug, Clone, Serialize)]
+pub struct Exported {
+    pub rows: u64,
+    pub error: Option<String>,
+}
+
+type Exports = SyncMutex<HashMap<String, watch::Sender<Option<Exported>>>>;
 
 impl Session {
     pub async fn open(config: &ConnConfig) -> Result<Session, PgFail> {
@@ -92,7 +116,8 @@ impl Session {
             lost,
             tx: SyncMutex::new(Tx::Auto),
             reopened: AtomicBool::new(false),
-            state: Mutex::new(State { cursor: None, notices }),
+            exports: Exports::default(),
+            state: Mutex::new(State { cursor: None, notices, hidden: 0 }),
         })
     }
 
@@ -133,18 +158,20 @@ impl Session {
 
     /// Runs statements in order and stops at the first failure.
     pub async fn run(&self, script: &str, out: Out) {
-        self.run_all(&sql::split(script), out).await;
+        self.run_all(&sql::split(script), 0, out).await;
     }
 
     /// Runs one query as it is. Text that holds several statements is refused, not split.
-    pub async fn browse(&self, query: String, out: Out) {
+    /// The last `hidden` columns are for Rustgres's own use, so exports leave them out.
+    pub async fn browse(&self, query: String, hidden: usize, out: Out) {
         let end = query.encode_utf16().count();
         let statement = Statement { text: query, start: 0, end, kind: Kind::Cursor };
-        self.run_all(&[statement], out).await;
+        self.run_all(&[statement], hidden, out).await;
     }
 
-    async fn run_all(&self, statements: &[Statement], out: Out) {
+    async fn run_all(&self, statements: &[Statement], hidden: usize, out: Out) {
         let state = &mut *self.state.lock().await;
+        state.hidden = hidden;
         if self.reopened.swap(false, Ordering::Relaxed) {
             let message = "The connection had closed and was reopened. Temporary tables and \
                            settings from before are gone.";
@@ -267,7 +294,9 @@ impl Session {
             self.exec(&guard).await.map_err(|e| self.fail(e))?;
         }
 
-        let prepared = match self.client.prepare(text).await {
+        // Both requests are sent at once, so the second costs no further round trip.
+        let (prepared, plan) = tokio::join!(self.client.prepare(text), self.plan(text, use_cursor));
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(e) => {
                 let position = char_position(&e).map(|p| sql::utf16_offset(statement, p));
@@ -287,8 +316,7 @@ impl Session {
             prepared.columns().iter().map(|c| ColumnInfo::new(c.name(), c.type_())).collect();
 
         if use_cursor {
-            let declare = format!("DECLARE {CURSOR} SCROLL CURSOR FOR {text}");
-            match self.exec(&declare).await {
+            match self.declare(text, plan).await {
                 Ok(()) if !owns_tx => {
                     let release = format!("RELEASE SAVEPOINT {CURSOR}");
                     self.exec(&release).await.map_err(|e| self.fail(e))?;
@@ -309,7 +337,9 @@ impl Session {
             return result;
         }
         let result_id = last.then(|| NEXT_RESULT.fetch_add(1, Ordering::Relaxed));
-        state.cursor = Some(Cursor { result_id, last_used: Instant::now(), owns_tx });
+        let exported = columns[..columns.len().saturating_sub(state.hidden)].to_vec();
+        state.cursor =
+            Some(Cursor { result_id, last_used: Instant::now(), owns_tx, columns: exported });
         send(out, Event::Columns { index, result_id, columns }).await?;
         let page = match self.page(state, out).await {
             Ok(page) => page,
@@ -327,6 +357,42 @@ impl Session {
             self.close_cursor(state).await?;
         }
         Ok((page.rows, end))
+    }
+
+    /// The query's plan. It names every function, also those inside views.
+    async fn plan(&self, text: &str, wanted: bool) -> Result<Vec<Row>, tokio_postgres::Error> {
+        if !wanted {
+            return Ok(Vec::new());
+        }
+        // This protocol refuses text that holds several statements.
+        self.client.query_typed(&format!("EXPLAIN (VERBOSE, COSTS OFF) {text}"), &[]).await
+    }
+
+    /// Declares the cursor.
+    ///
+    /// Moving a cursor back makes Postgres work out the rows again. With volatile functions that
+    /// would change values the user has seen, or repeat side effects, so those rows are kept.
+    async fn declare(
+        &self,
+        text: &str,
+        plan: Result<Vec<Row>, tokio_postgres::Error>,
+    ) -> Result<(), tokio_postgres::Error> {
+        let mut names = Vec::new();
+        for line in plan? {
+            names.extend(sql::called_functions(line.try_get(0)?));
+        }
+        let mut volatile = false;
+        if !names.is_empty() {
+            let sql = "SELECT FROM pg_catalog.pg_proc \
+                       WHERE proname = ANY($1) AND provolatile = 'v' LIMIT 1";
+            let found = self.client.query_typed(sql, &[(&names, Type::NAME_ARRAY)]).await?;
+            volatile = !found.is_empty();
+        }
+        let query = match volatile {
+            true => format!("WITH q AS MATERIALIZED (\n{text}\n) SELECT * FROM q"),
+            false => text.to_owned(),
+        };
+        self.exec(&format!("DECLARE {CURSOR} SCROLL CURSOR FOR {query}")).await
     }
 
     async fn direct(
@@ -528,6 +594,86 @@ impl Session {
         Ok(counts.last().unwrap_or(0))
     }
 
+    /// Writes a whole open result to `out`, from its first row. The result stays open.
+    ///
+    /// `Ok` is sent for each part. An error ends the file early, so that nobody takes it for whole.
+    pub async fn export(&self, result_id: u64, format: Format, key: String, out: Parts) {
+        let state = &mut *self.state.lock().await;
+        let mut rows = 0;
+        let error = match self.write_rows(state, result_id, format, &mut rows, &out).await {
+            Ok(()) => None,
+            Err(Stop::Closed) => Some("The download was stopped.".into()),
+            Err(Stop::Fail(fail)) => {
+                let fail = self.failed_page(state, fail).await;
+                let _ = out.send(Err(std::io::Error::other(fail.message.clone()))).await;
+                Some(fail.message)
+            }
+        };
+        self.export_slot(key).send_replace(Some(Exported { rows, error }));
+    }
+
+    async fn write_rows(
+        &self,
+        state: &mut State,
+        result_id: u64,
+        format: Format,
+        rows: &mut u64,
+        out: &Parts,
+    ) -> Result<(), Stop> {
+        let columns = self.use_cursor(state, result_id)?.columns.clone();
+        let send = async |part: Vec<u8>| out.send(Ok(part)).await.map_err(|_| Stop::Closed);
+        let mut encoder = Encoder::new(format, &columns);
+        let mut part = encoder.head();
+        self.exec(&format!("MOVE ABSOLUTE 0 IN {CURSOR}")).await.map_err(|e| self.fail(e))?;
+        let fetch = format!("FETCH {EXPORT_BATCH} FROM {CURSOR}");
+        loop {
+            let before = *rows;
+            let stream = self.client.simple_query_raw(&fetch).await.map_err(|e| self.fail(e))?;
+            let mut stream = pin!(stream);
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    message = stream.next() => message,
+                    () = out.closed() => return Err(Stop::Closed),
+                };
+                match message {
+                    None => break,
+                    Some(Err(e)) => return Err(self.fail(e).into()),
+                    Some(Ok(SimpleQueryMessage::Row(row))) => {
+                        *rows += 1;
+                        let value = |i| row.try_get(i).map_err(PgFail::from);
+                        let values: Vec<Option<&str>> =
+                            (0..columns.len()).map(value).collect::<Result<_, _>>()?;
+                        part.extend(encoder.row(&values));
+                        if part.len() >= EXPORT_PART {
+                            send(std::mem::take(&mut part)).await?;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+            self.use_cursor(state, result_id)?;
+            if *rows - before < EXPORT_BATCH {
+                break;
+            }
+        }
+        part.extend(encoder.tail());
+        send(part).await
+    }
+
+    fn export_slot(&self, key: String) -> watch::Sender<Option<Exported>> {
+        let mut exports = self.exports.lock().unwrap_or_else(PoisonError::into_inner);
+        exports.entry(key).or_default().clone()
+    }
+
+    /// Waits for an export to end. The call may come before the export begins.
+    pub async fn export_end(&self, key: &str) -> Option<Exported> {
+        let mut end = self.export_slot(key.to_owned()).subscribe();
+        let ended = end.wait_for(Option::is_some).await.ok()?.clone();
+        self.exports.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
+        ended
+    }
+
     /// The full value of one cell. Rows and columns count from 0.
     pub async fn cell(
         &self,
@@ -600,11 +746,11 @@ impl Session {
         }
     }
 
-    fn use_cursor(&self, state: &mut State, result_id: u64) -> Result<(), PgFail> {
+    fn use_cursor<'a>(&self, state: &'a mut State, result_id: u64) -> Result<&'a Cursor, PgFail> {
         match &mut state.cursor {
             Some(cursor) if cursor.result_id == Some(result_id) => {
                 cursor.last_used = Instant::now();
-                Ok(())
+                Ok(cursor)
             }
             _ => Err(PgFail::new(
                 FailKind::Expired,

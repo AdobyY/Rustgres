@@ -268,6 +268,28 @@ pub fn first_words(text: &str, count: usize) -> Vec<String> {
     words.take(count).collect()
 }
 
+/// Names followed directly by a bracket, as `EXPLAIN` writes function calls.
+pub fn called_functions(line: &str) -> Vec<String> {
+    let name_before = |(at, _): (usize, &str)| {
+        let before = &line[..at];
+        if let Some(quoted) = before.strip_suffix('"') {
+            // A quote inside a name is doubled.
+            let mut start = quoted.len();
+            loop {
+                start = quoted[..start].rfind('"')?;
+                match quoted[..start].strip_suffix('"') {
+                    Some(rest) => start = rest.len(),
+                    None => return Some(quoted[start + 1..].replace("\"\"", "\"")),
+                }
+            }
+        }
+        let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        let name = &before[before.trim_end_matches(part).len()..];
+        (!name.is_empty()).then(|| name.to_owned())
+    };
+    line.match_indices('(').filter_map(name_before).collect()
+}
+
 /// Maps a position reported by Postgres (1-based, in characters) to a script offset.
 pub fn utf16_offset(statement: &Statement, char_position: u32) -> usize {
     let before = (char_position as usize).saturating_sub(1);
@@ -369,6 +391,14 @@ mod tests {
         }
         assert!(split("").is_empty());
         assert!(split(" ;; \n").is_empty());
+    }
+
+    #[test]
+    fn finds_called_functions() {
+        let line = r#"  Output: random(), s."Odd ""f"((a.b)::text), (1 + lower(x)), "a"("y"(1))"#;
+        assert_eq!(called_functions(line), ["random", "Odd \"f", "lower", "a", "y"]);
+        assert!(called_functions("  Filter: (a > (1))").is_empty());
+        assert!(called_functions("").is_empty());
     }
 
     #[test]
