@@ -3,6 +3,7 @@ import {
   type Cell, type Column, type End, type PgFail, type Tx,
 } from "./api";
 import { app, ask, report } from "./app.svelte";
+import { PAGE, PageCache } from "./grid/pages";
 
 const SAVE_DELAY = 500;
 const PING_INTERVAL = 60_000;
@@ -13,20 +14,95 @@ const DRAW_INTERVAL = 50;
 export class Result {
   readonly key = crypto.randomUUID();
   columns = $state.raw<Column[]>([]);
-  /** The first rows. Later pages are loaded by the grid. */
+  /** The rows the run sent. Later pages come from `pages`. */
   rows = $state.raw<Cell[][]>([]);
   resultId = $state<number>();
   end = $state<End>();
   /** All rows, once Postgres has reported the end. */
   total = $state<number>();
   ms = $state(0);
+  /** Set once Postgres has closed the result. Rows already loaded stay. */
   expired = $state(false);
+  /** Whether Postgres still holds the result. */
+  private open = $state(false);
+  /** How many rows are known to exist. */
+  known = $state(0);
+  /** Changes when rows arrive. */
+  version = $state(0);
+  /** Set by the grid that shows this result. */
+  goToEnd = $state.raw<() => Promise<void>>();
+  readonly pages: PageCache;
 
   constructor(
     readonly sql: string,
-    /** Where the statement is in the editor, for running it again. */
-    readonly tabId: string,
-  ) {}
+    tab: Tab,
+  ) {
+    this.pages = new PageCache((offset) => this.load(tab, offset));
+    this.pages.onChange = () => this.version++;
+    this.pages.onError = (e) => {
+      if (!(e instanceof ApiFail && e.code === "expired")) app.notice = errorText(e);
+    };
+  }
+
+  /** Whether later pages exist beyond the rows the run sent. */
+  get canPage() {
+    return this.resultId !== undefined && this.end === "more";
+  }
+
+  /** Whether shortened values can be read in full. While the run goes on, the server makes this wait. */
+  get canOpenCells() {
+    return this.resultId !== undefined && !this.expired && (this.open || this.end === undefined);
+  }
+
+  row(index: number): Cell[] | undefined {
+    return this.canPage ? this.pages.row(index) : this.rows[index];
+  }
+
+  /** Shows rows while the statement is still running. */
+  draw(rows: Cell[][]) {
+    this.rows = rows;
+    this.known = rows.length;
+    this.version++;
+  }
+
+  finish(rows: Cell[][], end: End, total: number, ms: number, open: boolean) {
+    this.open = open;
+    this.draw(rows);
+    this.ms = ms;
+    if (end === "all") this.total = total;
+    if (end === "more") this.pages.put(0, rows);
+    this.end = end;
+  }
+
+  private async load(tab: Tab, offset: number): Promise<Cell[][]> {
+    if (this.expired) throw new ApiFail(422, "expired", "This result is closed.");
+    const rows: Cell[][] = [];
+    const reply = await request("GET", `/tabs/${tab.id}/results/${this.resultId}/rows?offset=${offset}`);
+    for await (const event of readEvents(reply)) {
+      if (Array.isArray(event)) rows.push(event);
+      else if (event.type === "tx") tab.tx = event.state;
+      else if (event.type === "failed") {
+        this.expired = true;
+        const { kind, message } = event.error;
+        throw new ApiFail(422, kind === "expired" ? "expired" : "postgres", message, event.error);
+      }
+    }
+    if (rows.length) this.known = Math.max(this.known, offset + rows.length);
+    if (rows.length < PAGE && (rows.length || offset === this.known)) this.total = offset + rows.length;
+    return rows;
+  }
+
+  /** Finds the number of rows, which makes Postgres run the query to its end. */
+  async count(tab: Tab) {
+    if (!this.canPage) return;
+    try {
+      const { count } = await api<{ count: number }>("GET", `/tabs/${tab.id}/results/${this.resultId}/count`);
+      this.total = this.known = count;
+    } catch (e) {
+      if (e instanceof ApiFail && e.pg) this.expired = true;
+      throw e;
+    }
+  }
 }
 
 export interface Message {
@@ -150,7 +226,7 @@ export class Tab {
         if (Array.isArray(event)) {
           rows.push(event);
           if (result && performance.now() - drawn > DRAW_INTERVAL) {
-            result.rows = rows.slice();
+            result.draw(rows.slice());
             drawn = performance.now();
           }
           continue;
@@ -162,7 +238,7 @@ export class Tab {
             rows = [];
             break;
           case "columns":
-            this.results.push(new Result(sql, this.id));
+            this.results.push(new Result(sql, this));
             result = this.results.at(-1)!;
             result.columns = event.columns;
             result.resultId = event.resultId;
@@ -172,12 +248,7 @@ export class Tab {
             break;
           case "done": {
             elapsed += event.ms;
-            if (result) {
-              result.rows = rows;
-              result.end = event.end;
-              result.ms = event.ms;
-              if (event.end === "all") result.total = event.rows;
-            }
+            result?.finish(rows, event.end, event.rows, event.ms, event.open);
             this.messages.push({ kind: "info", text: summary(sql, event.rows, event.ms, event.end) });
             break;
           }
@@ -185,7 +256,7 @@ export class Tab {
             this.messages.push({ kind: "notice", text: `${event.severity}: ${event.message}` });
             break;
           case "failed":
-            if (result) result.rows = rows;
+            result?.draw(rows);
             fail(event.error);
             break;
           case "tx":

@@ -173,7 +173,8 @@ This is the core of "fast" and must be built and measured first.
    it afterwards is safe. Inside a user transaction the attempt uses a
    savepoint. If a direct statement returns rows, the first 10,000 are shown
    and the grid says when more were discarded.
-4. If the first fetch reaches the end, the cursor closes and commits at once.
+4. If the first fetch reaches the end and no cell was shortened, the cursor
+   closes and commits at once.
    Otherwise it closes when the tab runs something else, or after 5 idle
    minutes, and the grid offers to run the query again. Inside a user
    transaction, only the cursor closes.
@@ -183,8 +184,9 @@ This is the core of "fast" and must be built and measured first.
    which makes Postgres run the whole query.
 7. In a multi-statement script, earlier results keep only their first page and
    say so.
-8. Cells over 10 KB are shortened in the grid. For cursor results, opening the
-   cell fetches the full value.
+8. Each result or page sends its first 1 MB of long values in full. After that,
+   cells over 10 KB are shortened. For cursor results, opening the cell fetches
+   the full value.
 
 Known costs, documented for users:
 

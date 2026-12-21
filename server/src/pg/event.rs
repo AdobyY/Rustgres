@@ -6,8 +6,10 @@ use tokio_postgres::{
     types::{Kind, Type},
 };
 
-/// Longer values are shortened in results.
-pub const CELL_LIMIT: usize = 10_240;
+/// Longer values may be shortened.
+const CELL_LIMIT: usize = 10_240;
+/// How many bytes of long values one result or page sends before shortening the rest.
+pub const LONG_VALUES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -33,6 +35,8 @@ pub enum Event {
         rows: u64,
         ms: u64,
         end: End,
+        /// Whether the result can still be read from.
+        open: bool,
     },
     Notice {
         severity: String,
@@ -85,10 +89,15 @@ pub enum Cell {
 }
 
 impl Cell {
-    pub fn new(value: Option<&str>) -> Cell {
+    /// `allowance` is what remains of [`LONG_VALUES`].
+    pub fn new(value: Option<&str>, allowance: &mut usize) -> Cell {
         match value {
             None => Cell::Null,
             Some(text) if text.len() <= CELL_LIMIT => Cell::Text(text.to_owned()),
+            Some(text) if text.len() <= *allowance => {
+                *allowance -= text.len();
+                Cell::Text(text.to_owned())
+            }
             Some(text) => Cell::Shortened {
                 short: text[..text.floor_char_boundary(CELL_LIMIT)].to_owned(),
                 bytes: text.len(),

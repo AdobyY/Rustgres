@@ -4,7 +4,7 @@
 
 use super::{
     connect::{ConnConfig, Connected},
-    event::{Cell, ColumnInfo, End, Event, FailKind, PgFail, Tx, char_position},
+    event::{Cell, ColumnInfo, End, Event, FailKind, LONG_VALUES, PgFail, Tx, char_position},
 };
 use crate::sql::{self, Kind, Statement};
 use futures_util::StreamExt;
@@ -172,7 +172,8 @@ impl Session {
         let started = Instant::now();
         if let Some(replacement) = self.replacement(text) {
             self.exec(&replacement).await.map_err(|e| self.fail(e))?;
-            return send(out, Event::Done { index, rows: 0, ms: 0, end: End::All }).await;
+            return send(out, Event::Done { index, rows: 0, ms: 0, end: End::All, open: false })
+                .await;
         }
         let (rows, end) = match kind {
             Kind::CopyStdio => {
@@ -185,7 +186,8 @@ impl Session {
             }
         };
         let ms = started.elapsed().as_millis() as u64;
-        send(out, Event::Done { index, rows, ms, end }).await
+        let open = state.cursor.is_some();
+        send(out, Event::Done { index, rows, ms, end, open }).await
     }
 
     /// Statements that would also drop the client library's prepared statements.
@@ -297,19 +299,22 @@ impl Session {
         let result_id = last.then(|| NEXT_RESULT.fetch_add(1, Ordering::Relaxed));
         state.cursor = Some(Cursor { result_id, last_used: Instant::now(), owns_tx });
         send(out, Event::Columns { index, result_id, columns }).await?;
-        let rows = match self.page(state, out).await {
-            Ok(rows) => rows,
+        let page = match self.page(state, out).await {
+            Ok(page) => page,
             Err(Stop::Fail(fail)) => return Err(self.failed_fetch(state, fail).await.into()),
             Err(closed) => return Err(closed),
         };
         forward_notices(state, out).await?;
-        let end = match (rows < PAGE, last) {
+        let end = match (page.rows < PAGE, last) {
             (true, _) => End::All,
-            (false, true) => return Ok((rows, End::More)),
+            (false, true) => End::More,
             (false, false) => End::FirstPage,
         };
-        self.close_cursor(state).await?;
-        Ok((rows, end))
+        // Shortened values can be read in full only while the cursor is open.
+        if !last || (end == End::All && !page.shortened) {
+            self.close_cursor(state).await?;
+        }
+        Ok((page.rows, end))
     }
 
     async fn direct(
@@ -321,9 +326,14 @@ impl Session {
         out: &Out,
     ) -> Result<(u64, End), Stop> {
         let stream = self.client.simple_query_raw(text).await.map_err(|e| self.fail(e))?;
-        match self.read(state, stream, DIRECT_LIMIT, Some((index, columns)), out).await {
-            Ok(rows) if rows > DIRECT_LIMIT && !columns.is_empty() => Ok((rows, End::Discarded)),
-            Ok(rows) => Ok((rows, End::All)),
+        match self
+            .read(state, stream, Page::default(), DIRECT_LIMIT, Some((index, columns)), out)
+            .await
+        {
+            Ok(Page { rows, .. }) if rows > DIRECT_LIMIT && !columns.is_empty() => {
+                Ok((rows, End::Discarded))
+            }
+            Ok(Page { rows, .. }) => Ok((rows, End::All)),
             Err(Stop::Fail(fail)) => {
                 if self.tx() != Tx::Auto {
                     self.set_tx(Tx::Failed);
@@ -335,31 +345,31 @@ impl Session {
     }
 
     /// Sends the next page from the cursor.
-    async fn page(&self, state: &mut State, out: &Out) -> Result<u64, Stop> {
+    async fn page(&self, state: &mut State, out: &Out) -> Result<Page, Stop> {
         let steps = PAGE_STEPS.map(|rows| format!("FETCH {rows} FROM {CURSOR}"));
         // Every request is sent at once, so the steps do not wait for each other's replies.
         let mut streams = Vec::with_capacity(steps.len());
         for step in &steps {
             streams.push(self.client.simple_query_raw(step).await.map_err(|e| self.fail(e))?);
         }
-        let mut rows = 0;
+        let mut page = Page::default();
         for stream in streams {
-            rows += self.read(state, stream, PAGE, None, out).await?;
+            page = self.read(state, stream, page, PAGE, None, out).await?;
         }
-        Ok(rows)
+        Ok(page)
     }
 
-    /// Sends up to `limit` rows and returns the count Postgres reports.
+    /// Sends up to `limit` rows, adding them to `page`.
     async fn read(
         &self,
         state: &mut State,
         stream: SimpleQueryStream,
+        mut page: Page,
         limit: u64,
         columns: Option<(usize, &[ColumnInfo])>,
         out: &Out,
-    ) -> Result<u64, Stop> {
+    ) -> Result<Page, Stop> {
         let mut rows = 0;
-        let mut total = 0;
         let mut stream = pin!(stream);
         loop {
             let message = tokio::select! {
@@ -372,7 +382,7 @@ impl Session {
                 () = out.closed() => return Err(Stop::Closed),
             };
             match message {
-                None => return Ok(total),
+                None => return Ok(page),
                 Some(Err(e)) => return Err(self.fail(e).into()),
                 Some(Ok(SimpleQueryMessage::RowDescription(_))) => {
                     if let Some((index, columns)) = columns {
@@ -383,10 +393,10 @@ impl Session {
                 Some(Ok(SimpleQueryMessage::Row(row))) => {
                     rows += 1;
                     if rows <= limit {
-                        send(out, Event::Row(cells(&row)?)).await?;
+                        send(out, Event::Row(page.cells(&row)?)).await?;
                     }
                 }
-                Some(Ok(SimpleQueryMessage::CommandComplete(count))) => total = count,
+                Some(Ok(SimpleQueryMessage::CommandComplete(count))) => page.rows += count,
                 Some(Ok(_)) => {}
             }
         }
@@ -461,10 +471,10 @@ impl Session {
             self.page(state, &out).await
         };
         let event = match result.await {
-            Ok(rows) => {
+            Ok(Page { rows, .. }) => {
                 let ms = started.elapsed().as_millis() as u64;
                 let end = if rows < PAGE { End::All } else { End::More };
-                Event::Done { index: 0, rows, ms, end }
+                Event::Done { index: 0, rows, ms, end, open: true }
             }
             // The browser scrolled on. The unread rows are discarded and the result stays open.
             Err(Stop::Closed) => return,
@@ -568,9 +578,31 @@ fn rejected(message: &str) -> PgFail {
     PgFail::new(FailKind::Rejected, message)
 }
 
-fn cells(row: &SimpleQueryRow) -> Result<Vec<Cell>, PgFail> {
-    let cell = |i| row.try_get(i).map(Cell::new).map_err(PgFail::from);
-    (0..row.len()).map(cell).collect()
+/// What has been read of a result or page.
+struct Page {
+    /// The count Postgres reports, which may exceed the rows sent.
+    rows: u64,
+    /// Bytes of long values that may still be sent.
+    allowance: usize,
+    shortened: bool,
+}
+
+impl Default for Page {
+    fn default() -> Self {
+        Page { rows: 0, allowance: LONG_VALUES, shortened: false }
+    }
+}
+
+impl Page {
+    fn cells(&mut self, row: &SimpleQueryRow) -> Result<Vec<Cell>, PgFail> {
+        let mut cells = Vec::with_capacity(row.len());
+        for i in 0..row.len() {
+            let cell = Cell::new(row.try_get(i)?, &mut self.allowance);
+            self.shortened |= matches!(cell, Cell::Shortened { .. });
+            cells.push(cell);
+        }
+        Ok(cells)
+    }
 }
 
 async fn send(out: &Out, event: Event) -> Result<(), Stop> {

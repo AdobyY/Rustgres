@@ -227,11 +227,27 @@ async fn notices_are_forwarded() {
 async fn large_cells_are_shortened() {
     both(|db| async move {
         let s = db.session().await;
-        let out = run(&s, "select 'a' || repeat('é', 6000), repeat('x', 10240)").await.ok();
-        let row = out.rows()[0].clone();
-        assert_eq!(row[0]["bytes"], 12_001);
-        assert_eq!(row[0]["short"].as_str().unwrap().len(), 10_239);
-        assert_eq!(row[1].as_str().unwrap().len(), 10_240);
+        let out = run(&s, "select 'a' || repeat('é', 6000)").await.ok();
+        assert_eq!(out.rows()[0][0].as_str().unwrap().len(), 12_001);
+        assert_eq!(out.one("done")["open"], false);
+
+        // The first megabyte of long values is complete. Later ones are shortened.
+        let sql =
+            "select 'a' || repeat('é', 6000), repeat('x', 10240) from generate_series(1, 100)";
+        let out = run(&s, sql).await.ok();
+        assert!(out.rows()[0][0].is_string());
+        let last = out.rows()[99].clone();
+        assert_eq!(last[0]["bytes"], 12_001);
+        assert_eq!(last[0]["short"].as_str().unwrap().len(), 10_239);
+        assert_eq!(last[1].as_str().unwrap().len(), 10_240);
+
+        // The result stays open, so that they can be read in full.
+        assert_eq!(
+            (&out.one("done")["end"], &out.one("done")["open"]),
+            (&json!("all"), &json!(true))
+        );
+        let id = out.one("columns")["resultId"].as_u64().unwrap();
+        assert_eq!(s.cell(id, 99, 0).await.unwrap().unwrap().len(), 12_001);
     })
     .await;
 }

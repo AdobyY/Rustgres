@@ -22,7 +22,7 @@ export interface Column {
 export type StreamEvent =
   | { type: "statement"; index: number; start: number; end: number; sql: string }
   | { type: "columns"; index: number; resultId?: number; columns: Column[] }
-  | { type: "done"; index: number; rows: number; ms: number; end: End }
+  | { type: "done"; index: number; rows: number; ms: number; end: End; open: boolean }
   | { type: "notice"; severity: string; message: string }
   | { type: "failed"; index: number; error: PgFail }
   | { type: "tx"; state: Tx };

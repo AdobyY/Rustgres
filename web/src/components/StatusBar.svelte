@@ -8,10 +8,11 @@
   const rows = $derived.by(() => {
     const result = tab.pane === "result" ? tab.shown : undefined;
     if (!result) return "";
-    const known = result.total ?? result.rows.length;
+    const known = result.total ?? result.known;
     const more = result.total === undefined && result.end !== "all" ? "+" : "";
     return `${known.toLocaleString("en")}${more} ${known === 1 && !more ? "row" : "rows"}`;
   });
+  const canGoToEnd = $derived(tab.pane === "result" && tab.shown?.total === undefined && tab.shown?.canPage && !tab.shown.expired);
   const parts = $derived([
     tab.running ? "Running…" : rows,
     !tab.running && tab.ms !== undefined ? `${tab.ms.toLocaleString("en")} ms` : "",
@@ -27,6 +28,9 @@
   {#if tab.running}
     <button onclick={() => report(tab.cancel())}>Cancel <kbd>Esc</kbd></button>
   {:else}
+    {#if canGoToEnd}
+      <button onclick={() => report(tab.shown!.goToEnd?.() ?? Promise.resolve())}>Go to end</button>
+    {/if}
     {#if tab.tx === "open"}
       <button onclick={() => report(tab.run("commit"))}>Commit</button>
     {/if}
