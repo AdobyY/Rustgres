@@ -1,4 +1,4 @@
-use rustgres::{AppState, config::Config, http::router, store::Store};
+use rustgres::{AppState, config::Config, http::router, pg::connect::ConnConfig, store::Store};
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
@@ -36,6 +36,9 @@ fn serve() -> ExitCode {
 
 async fn run(config: Config) -> Result<(), String> {
     let port = config.port;
+    if let Some(url) = &config.database_url {
+        ConnConfig::from_url(url).map_err(|e| format!("DATABASE_URL: {e}"))?;
+    }
     let store = Store::open(&config.data_dir, config.key).map_err(|e| e.to_string())?;
     let app = router(AppState::new(config, store));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))

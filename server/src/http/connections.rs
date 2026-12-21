@@ -1,0 +1,236 @@
+use crate::{
+    AppState,
+    error::ApiError,
+    pg::connect::ConnConfig,
+    store::{SavedConnection, SslMode},
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// The connection given in `DATABASE_URL`.
+const ENV_ID: &str = "env";
+
+type Result<T> = std::result::Result<T, ApiError>;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Form {
+    /// Set when testing changes to a saved connection.
+    #[serde(default, skip_serializing)]
+    id: Option<String>,
+    name: String,
+    host: String,
+    port: u16,
+    database: String,
+    user: String,
+    /// `None` means the saved password.
+    password: Option<String>,
+    ssl_mode: SslMode,
+    ca_cert: Option<String>,
+    read_only: bool,
+    color: Option<String>,
+}
+
+impl Form {
+    fn check(mut self) -> Result<Form> {
+        for field in [&mut self.name, &mut self.host, &mut self.database, &mut self.user] {
+            *field = field.trim().to_owned();
+        }
+        for (label, value) in
+            [("host", &self.host), ("database", &self.database), ("user", &self.user)]
+        {
+            if value.is_empty() {
+                return Err(ApiError::invalid(format!("Enter the {label}.")));
+            }
+        }
+        if self.port == 0 {
+            return Err(ApiError::invalid("Enter a port from 1 to 65535."));
+        }
+        if self.name.is_empty() {
+            self.name = format!("{} on {}", self.database, self.host);
+        }
+        self.ca_cert = self.ca_cert.filter(|pem| !pem.trim().is_empty());
+        Ok(self)
+    }
+
+    fn into_saved(self, id: String) -> SavedConnection {
+        SavedConnection {
+            id,
+            name: self.name,
+            host: self.host,
+            port: self.port,
+            database: self.database,
+            user: self.user,
+            ssl_mode: self.ssl_mode,
+            ca_cert: self.ca_cert,
+            read_only: self.read_only,
+            color: self.color,
+            has_password: false,
+        }
+    }
+}
+
+/// Finds what is needed to open a saved connection.
+pub async fn resolve(app: &AppState, id: &str) -> Result<ConnConfig> {
+    if id == ENV_ID
+        && let Some(config) = env_connection(app)
+    {
+        return Ok(config);
+    }
+    let id = id.to_owned();
+    app.with_store(move |store| {
+        let saved = store.list_connections()?.into_iter().find(|c| c.id == id);
+        let c = saved.ok_or_else(|| ApiError::not_found("The connection"))?;
+        Ok(ConnConfig {
+            password: store.connection_password(&id)?,
+            host: c.host,
+            port: c.port,
+            database: c.database,
+            user: c.user,
+            ssl_mode: c.ssl_mode,
+            ca_cert: c.ca_cert,
+            read_only: c.read_only,
+        })
+    })
+    .await
+}
+
+/// `main` has already checked that the address is valid.
+fn env_connection(app: &AppState) -> Option<ConnConfig> {
+    ConnConfig::from_url(app.config.database_url.as_deref()?).ok()
+}
+
+fn refuse_env(id: &str) -> Result<()> {
+    if id != ENV_ID {
+        return Ok(());
+    }
+    let message = "This connection comes from DATABASE_URL and cannot be changed here.";
+    Err(ApiError::new(StatusCode::FORBIDDEN, "fixed_connection", message))
+}
+
+pub async fn list(State(app): State<AppState>) -> Result<Json<Vec<SavedConnection>>> {
+    let mut connections = app.with_store(|store| Ok(store.list_connections()?)).await?;
+    if let Some(c) = env_connection(&app) {
+        let env = SavedConnection {
+            id: ENV_ID.into(),
+            name: "default".into(),
+            host: c.host,
+            port: c.port,
+            database: c.database,
+            user: c.user,
+            ssl_mode: c.ssl_mode,
+            ca_cert: None,
+            read_only: false,
+            color: None,
+            has_password: c.password.is_some(),
+        };
+        connections.insert(0, env);
+    }
+    Ok(Json(connections))
+}
+
+async fn save(app: &AppState, id: String, form: Form) -> Result<Json<SavedConnection>> {
+    app.with_store(move |store| {
+        let password = form.password.clone();
+        store.save_connection(&form.into_saved(id.clone()), password.as_deref())?;
+        let saved = store.list_connections()?.into_iter().find(|c| c.id == id);
+        saved.map(Json).ok_or_else(|| ApiError::not_found("The connection"))
+    })
+    .await
+}
+
+pub async fn create(
+    State(app): State<AppState>,
+    Json(form): Json<Form>,
+) -> Result<Json<SavedConnection>> {
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).map_err(|e| ApiError::internal(e.to_string()))?;
+    let id = format!("c{:016x}", u64::from_be_bytes(bytes));
+    save(&app, id, form.check()?).await
+}
+
+pub async fn update(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Json(form): Json<Form>,
+) -> Result<Json<SavedConnection>> {
+    refuse_env(&id)?;
+    let form = form.check()?;
+    resolve_exists(&app, &id).await?;
+    save(&app, id, form).await
+}
+
+async fn resolve_exists(app: &AppState, id: &str) -> Result<()> {
+    let id = id.to_owned();
+    app.with_store(move |store| match store.list_connections()?.iter().any(|c| c.id == id) {
+        true => Ok(()),
+        false => Err(ApiError::not_found("The connection")),
+    })
+    .await
+}
+
+pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Result<StatusCode> {
+    refuse_env(&id)?;
+    let tabs = app
+        .with_store(move |store| {
+            let tabs = store.list_tabs()?.into_iter().filter(|tab| tab.connection_id == id);
+            let tabs: Vec<String> = tabs.map(|tab| tab.id).collect();
+            store.delete_connection(&id)?;
+            Ok(tabs)
+        })
+        .await?;
+    for tab in tabs {
+        app.sessions.close(&tab).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result<Json<Value>> {
+    let form = form.check()?;
+    let password = match (&form.password, &form.id) {
+        (None, Some(id)) => resolve(&app, id).await?.password,
+        (password, _) => password.clone(),
+    };
+    let config = ConnConfig {
+        host: form.host,
+        port: form.port,
+        database: form.database,
+        user: form.user,
+        password: password.filter(|p| !p.is_empty()),
+        ssl_mode: form.ssl_mode,
+        ca_cert: form.ca_cert,
+        read_only: form.read_only,
+    };
+    let connected = config.connect().await?;
+    let row = connected.client.query_one("SHOW server_version", &[]).await;
+    let version: String =
+        row.map_err(|e| ApiError::from(crate::pg::event::PgFail::from(e)))?.get(0);
+    Ok(Json(json!({ "version": version })))
+}
+
+#[derive(Deserialize)]
+pub struct Url {
+    url: String,
+}
+
+pub async fn parse_url(Json(body): Json<Url>) -> Result<Json<Form>> {
+    let c = ConnConfig::from_url(&body.url).map_err(ApiError::invalid)?;
+    Ok(Json(Form {
+        id: None,
+        name: String::new(),
+        host: c.host,
+        port: c.port,
+        database: c.database,
+        user: c.user,
+        password: c.password,
+        ssl_mode: c.ssl_mode,
+        ca_cert: None,
+        read_only: false,
+        color: None,
+    }))
+}

@@ -17,10 +17,15 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, mpsc};
-use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, SimpleQueryRow, error::SqlState};
+use tokio_postgres::{
+    CancelToken, Client, SimpleQueryMessage, SimpleQueryRow, SimpleQueryStream, error::SqlState,
+};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 pub const PAGE: u64 = 500;
+/// Postgres finishes a whole `FETCH` before sending any of it. Reading a page in growing steps
+/// shows the first rows of a slow query early.
+const PAGE_STEPS: [u64; 3] = [10, 90, 400];
 const DIRECT_LIMIT: u64 = 10_000;
 const CURSOR: &str = "rustgres_c";
 
@@ -265,8 +270,7 @@ impl Session {
         let result_id = last.then(|| NEXT_RESULT.fetch_add(1, Ordering::Relaxed));
         state.cursor = Some(Cursor { result_id, last_used: Instant::now(), owns_tx });
         send(out, Event::Columns { index, result_id, columns }).await?;
-        let fetch = format!("FETCH {PAGE} FROM {CURSOR}");
-        let rows = match self.stream(state, &fetch, PAGE, None, out).await {
+        let rows = match self.page(state, out).await {
             Ok(rows) => rows,
             Err(Stop::Fail(fail)) => return Err(self.failed_fetch(state, fail).await.into()),
             Err(closed) => return Err(closed),
@@ -289,7 +293,8 @@ impl Session {
         columns: &[ColumnInfo],
         out: &Out,
     ) -> Result<(u64, End), Stop> {
-        match self.stream(state, text, DIRECT_LIMIT, Some((index, columns)), out).await {
+        let stream = self.client.simple_query_raw(text).await.map_err(|e| self.fail(e))?;
+        match self.read(state, stream, DIRECT_LIMIT, Some((index, columns)), out).await {
             Ok(rows) if rows > DIRECT_LIMIT && !columns.is_empty() => Ok((rows, End::Discarded)),
             Ok(rows) => Ok((rows, End::All)),
             Err(Stop::Fail(fail)) => {
@@ -302,22 +307,32 @@ impl Session {
         }
     }
 
+    /// Sends the next page from the cursor.
+    async fn page(&self, state: &mut State, out: &Out) -> Result<u64, Stop> {
+        let steps = PAGE_STEPS.map(|rows| format!("FETCH {rows} FROM {CURSOR}"));
+        // Every request is sent at once, so the steps do not wait for each other's replies.
+        let mut streams = Vec::with_capacity(steps.len());
+        for step in &steps {
+            streams.push(self.client.simple_query_raw(step).await.map_err(|e| self.fail(e))?);
+        }
+        let mut rows = 0;
+        for stream in streams {
+            rows += self.read(state, stream, PAGE, None, out).await?;
+        }
+        Ok(rows)
+    }
+
     /// Sends up to `limit` rows and returns the count Postgres reports.
-    async fn stream(
+    async fn read(
         &self,
         state: &mut State,
-        text: &str,
+        stream: SimpleQueryStream,
         limit: u64,
         columns: Option<(usize, &[ColumnInfo])>,
         out: &Out,
     ) -> Result<u64, Stop> {
         let mut rows = 0;
         let mut total = 0;
-        let query = async { self.client.simple_query_raw(text).await };
-        let stream = tokio::select! {
-            stream = query => stream.map_err(|e| self.fail(e))?,
-            () = out.closed() => return Err(Stop::Closed),
-        };
         let mut stream = pin!(stream);
         loop {
             let message = tokio::select! {
@@ -416,7 +431,7 @@ impl Session {
             self.exec(&format!("MOVE ABSOLUTE {offset} IN {CURSOR}"))
                 .await
                 .map_err(|e| self.fail(e))?;
-            self.stream(state, &format!("FETCH {PAGE} FROM {CURSOR}"), PAGE, None, &out).await
+            self.page(state, &out).await
         };
         let event = match result.await {
             Ok(rows) => {

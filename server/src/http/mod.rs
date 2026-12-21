@@ -1,4 +1,6 @@
 pub mod auth;
+mod connections;
+mod tabs;
 
 use crate::{AppState, error::ApiError};
 use axum::{
@@ -7,7 +9,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     middleware::{Next, from_fn, from_fn_with_state},
     response::Response,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
@@ -21,6 +23,21 @@ pub fn router(state: AppState) -> Router {
     let private = Router::new()
         .route("/me", get(|| async { StatusCode::OK }))
         .route("/logout", post(auth::logout))
+        .route("/connections", get(connections::list).post(connections::create))
+        .route("/connections/test", post(connections::test))
+        .route("/connections/parse-url", post(connections::parse_url))
+        .route("/connections/{id}", put(connections::update).delete(connections::delete))
+        .route("/tabs", get(tabs::list))
+        .route("/tabs/{id}", put(tabs::save).delete(tabs::delete))
+        .route("/tabs/{id}/run", post(tabs::run))
+        .route("/tabs/{id}/cancel", post(tabs::cancel))
+        .route("/tabs/{id}/disconnect", post(tabs::disconnect))
+        .route("/tabs/{id}/results/{result}/rows", get(tabs::rows))
+        .route("/tabs/{id}/results/{result}/count", get(tabs::count))
+        .route("/tabs/{id}/results/{result}/cell", get(tabs::cell))
+        .route("/ping", post(tabs::ping))
+        .route("/history", get(tabs::history).delete(tabs::clear_history))
+        .route("/settings/{name}", get(tabs::setting).put(tabs::set_setting))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "not_found", "Not found.") })
         .layer(from_fn_with_state(state.clone(), auth::require_login));
     Router::new()

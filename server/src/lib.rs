@@ -25,4 +25,14 @@ impl AppState {
             store: Arc::new(store),
         }
     }
+
+    /// Uses the store on a thread that may block.
+    pub async fn with_store<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&store::Store) -> Result<T, error::ApiError> + Send + 'static,
+    ) -> Result<T, error::ApiError> {
+        let store = self.store.clone();
+        let result = tokio::task::spawn_blocking(move || work(&store)).await;
+        result.map_err(|e| error::ApiError::internal(e.to_string()))?
+    }
 }

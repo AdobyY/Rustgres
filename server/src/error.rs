@@ -1,3 +1,7 @@
+use crate::{
+    pg::event::{FailKind, PgFail},
+    store::StoreError,
+};
 use axum::{
     Json,
     http::StatusCode,
@@ -5,23 +9,64 @@ use axum::{
 };
 use serde_json::json;
 
-/// An API failure, sent as `{"error":{"code","message"}}`.
+/// An API failure, sent as `{"error":{"code","message","pg"}}`.
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    /// What Postgres reported, when it caused the failure.
+    pub pg: Option<Box<PgFail>>,
 }
 
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        ApiError { status, code, message: message.into() }
+        ApiError { status, code, message: message.into(), pg: None }
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        ApiError::new(StatusCode::BAD_REQUEST, "invalid", message)
+    }
+
+    pub fn not_found(what: &str) -> Self {
+        ApiError::new(StatusCode::NOT_FOUND, "not_found", format!("{what} was not found."))
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
+    }
+}
+
+impl From<PgFail> for ApiError {
+    fn from(fail: PgFail) -> Self {
+        let code = match fail.kind {
+            FailKind::Rejected => "rejected",
+            FailKind::Expired => "expired",
+            FailKind::Sql | FailKind::Connection | FailKind::Refused => "postgres",
+        };
+        ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code,
+            message: fail.message.clone(),
+            pg: Some(Box::new(fail)),
+        }
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::WrongKey => {
+                ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "wrong_key", e.to_string())
+            }
+            StoreError::Other(message) => ApiError::internal(message),
+        }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = json!({ "error": { "code": self.code, "message": self.message } });
-        (self.status, Json(body)).into_response()
+        let error = json!({ "code": self.code, "message": self.message, "pg": self.pg });
+        (self.status, Json(json!({ "error": error }))).into_response()
     }
 }
