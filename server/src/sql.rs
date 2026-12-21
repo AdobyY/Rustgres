@@ -259,6 +259,15 @@ pub fn is_ddl(text: &str) -> bool {
         if ["create", "alter", "drop", "comment", "import"].contains(&word.as_str()))
 }
 
+/// The first unquoted words of a statement, in lower case.
+pub fn first_words(text: &str, count: usize) -> Vec<String> {
+    let words = Scanner { text, at: 0 }.map_while(|(token, ..)| match token {
+        Token::Word(word) => Some(word),
+        _ => None,
+    });
+    words.take(count).collect()
+}
+
 /// Maps a position reported by Postgres (1-based, in characters) to a script offset.
 pub fn utf16_offset(statement: &Statement, char_position: u32) -> usize {
     let before = (char_position as usize).saturating_sub(1);

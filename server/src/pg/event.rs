@@ -1,0 +1,198 @@
+//! What a running script reports to the browser, one JSON value per line.
+
+use serde::Serialize;
+use tokio_postgres::{
+    error::{ErrorPosition, SqlState},
+    types::{Kind, Type},
+};
+
+/// Longer values are shortened in results.
+pub const CELL_LIMIT: usize = 10_240;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Event {
+    Statement {
+        index: usize,
+        start: usize,
+        end: usize,
+        sql: String,
+    },
+    Columns {
+        index: usize,
+        /// Present when more rows can be fetched later.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result_id: Option<u64>,
+        columns: Vec<ColumnInfo>,
+    },
+    /// Sent as a bare array.
+    #[serde(skip)]
+    Row(Vec<Cell>),
+    Done {
+        index: usize,
+        rows: u64,
+        ms: u64,
+        end: End,
+    },
+    Notice {
+        severity: String,
+        message: String,
+    },
+    Failed {
+        index: usize,
+        error: PgFail,
+    },
+    Tx {
+        state: Tx,
+    },
+}
+
+impl Event {
+    pub fn to_line(&self) -> Vec<u8> {
+        let json = match self {
+            Event::Row(cells) => serde_json::to_vec(cells),
+            event => serde_json::to_vec(event),
+        };
+        let mut line = json.unwrap_or_default();
+        line.push(b'\n');
+        line
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnInfo {
+    pub name: String,
+    pub type_name: String,
+}
+
+impl ColumnInfo {
+    pub fn new(name: &str, type_: &Type) -> Self {
+        let type_name = match type_.kind() {
+            Kind::Array(element) => format!("{}[]", element.name()),
+            _ => type_.name().to_owned(),
+        };
+        ColumnInfo { name: name.to_owned(), type_name }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Cell {
+    Null,
+    Text(String),
+    Shortened { short: String, bytes: usize },
+}
+
+impl Cell {
+    pub fn new(value: Option<&str>) -> Cell {
+        match value {
+            None => Cell::Null,
+            Some(text) if text.len() <= CELL_LIMIT => Cell::Text(text.to_owned()),
+            Some(text) => Cell::Shortened {
+                short: text[..text.floor_char_boundary(CELL_LIMIT)].to_owned(),
+                bytes: text.len(),
+            },
+        }
+    }
+}
+
+/// Why a result stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum End {
+    /// Every row was sent.
+    All,
+    /// The next rows can be fetched.
+    More,
+    /// The statement finished, but only its first rows were sent.
+    Discarded,
+    /// A later statement in the script closed this result.
+    FirstPage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Tx {
+    Auto,
+    Open,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FailKind {
+    /// Postgres refused the statement.
+    Sql,
+    /// The connection could not be made, or was lost.
+    Connection,
+    /// Nothing listens at the address.
+    Refused,
+    /// Rustgres does not support the statement.
+    Rejected,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgFail {
+    pub kind: FailKind,
+    pub message: String,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+    pub sqlstate: Option<String>,
+    /// A UTF-16 offset into the submitted script.
+    pub position: Option<usize>,
+}
+
+impl PgFail {
+    pub fn new(kind: FailKind, message: impl Into<String>) -> Self {
+        let message = message.into();
+        PgFail { kind, message, detail: None, hint: None, sqlstate: None, position: None }
+    }
+
+    pub fn is(&self, state: &SqlState) -> bool {
+        self.sqlstate.as_deref() == Some(state.code())
+    }
+}
+
+/// The position Postgres reported, in characters from 1.
+pub fn char_position(e: &tokio_postgres::Error) -> Option<u32> {
+    match e.as_db_error()?.position()? {
+        ErrorPosition::Original(position) => Some(*position),
+        ErrorPosition::Internal { .. } => None,
+    }
+}
+
+impl From<tokio_postgres::Error> for PgFail {
+    fn from(e: tokio_postgres::Error) -> Self {
+        if let Some(db) = e.as_db_error() {
+            // FATAL and PANIC end the connection.
+            let lost = !matches!(db.severity(), "ERROR")
+                && db.parsed_severity() != Some(tokio_postgres::error::Severity::Error);
+            return PgFail {
+                kind: if lost { FailKind::Connection } else { FailKind::Sql },
+                message: db.message().to_owned(),
+                detail: db.detail().map(str::to_owned),
+                hint: db.hint().map(str::to_owned),
+                sqlstate: Some(db.code().code().to_owned()),
+                position: None,
+            };
+        }
+        let mut message = e.to_string();
+        let mut kind = FailKind::Connection;
+        let mut source = std::error::Error::source(&e);
+        while let Some(cause) = source {
+            let text = cause.to_string();
+            if !message.contains(&text) {
+                message = format!("{message}: {text}");
+            }
+            if let Some(io) = cause.downcast_ref::<std::io::Error>()
+                && io.kind() == std::io::ErrorKind::ConnectionRefused
+            {
+                kind = FailKind::Refused;
+            }
+            source = cause.source();
+        }
+        PgFail::new(kind, message)
+    }
+}
