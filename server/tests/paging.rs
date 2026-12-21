@@ -1,0 +1,292 @@
+mod common;
+
+use common::{Output, TestDb, both, collect, run};
+use rustgres::pg::{
+    event::{FailKind, Tx},
+    registry::{Limits, Registry},
+    session::Session,
+};
+use serde_json::json;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{sync::mpsc, time::sleep};
+
+const MILLION: &str = "select g from generate_series(1,1000000) g";
+
+fn result_id(out: &Output) -> u64 {
+    out.one("columns")["resultId"].as_u64().unwrap()
+}
+
+async fn rows(s: &Session, id: u64, offset: u64) -> Output {
+    collect(|out| s.rows(id, offset, out)).await
+}
+
+fn failure(out: &Output) -> &str {
+    out.one("failed")["error"]["kind"].as_str().unwrap()
+}
+
+/// States of other backends in the test database.
+async fn backends(db: &TestDb) -> Vec<String> {
+    let sql = "select coalesce(state, '') from pg_stat_activity
+               where datname = current_database() and application_name = 'Rustgres'";
+    let rows = db.client().await.query(sql, &[]).await.unwrap();
+    rows.iter().map(|r| r.get(0)).collect()
+}
+
+async fn eventually<F: Future<Output = bool>>(check: impl Fn() -> F) {
+    let started = Instant::now();
+    while !check().await {
+        assert!(started.elapsed() < Duration::from_secs(2), "condition not reached in 2 s");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn registry(cursor_ms: u64, session_ms: u64) -> Registry {
+    Registry::new(Limits {
+        cursor_idle: Duration::from_millis(cursor_ms),
+        session_idle: Duration::from_millis(session_ms),
+    })
+}
+
+#[tokio::test]
+async fn rows_at_any_offset() {
+    both(|db| async move {
+        let s = db.session().await;
+        let id = result_id(&run(&s, MILLION).await.ok());
+        let out = rows(&s, id, 999_800).await.ok();
+        assert_eq!(out.rows().len(), 200);
+        assert_eq!(out.rows()[199], &json!(["1000000"]));
+        assert_eq!(out.one("done")["end"], "all");
+        let out = rows(&s, id, 0).await.ok();
+        assert_eq!(out.rows()[0], &json!(["1"]));
+        assert_eq!(out.one("done")["end"], "more");
+        assert_eq!(rows(&s, id, 2_000_000).await.ok().rows().len(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn count_reads_to_end() {
+    both(|db| async move {
+        let s = db.session().await;
+        let id = result_id(&run(&s, MILLION).await.ok());
+        assert_eq!(s.count(id).await.unwrap(), 1_000_000);
+        assert_eq!(rows(&s, id, 0).await.ok().rows()[0], &json!(["1"]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cell_returns_full_value() {
+    both(|db| async move {
+        let s = db.session().await;
+        let sql = "select g, repeat('é', 6000), null from generate_series(1,600) g";
+        let id = result_id(&run(&s, sql).await.ok());
+        assert_eq!(s.cell(id, 0, 1).await.unwrap().unwrap(), "é".repeat(6000));
+        assert_eq!(s.cell(id, 599, 0).await.unwrap().as_deref(), Some("600"));
+        assert_eq!(s.cell(id, 0, 2).await.unwrap(), None);
+        assert_eq!(s.cell(id, 600, 0).await.unwrap_err().kind, FailKind::Rejected);
+        assert_eq!(s.cell(id, 0, 3).await.unwrap_err().kind, FailKind::Rejected);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn new_run_expires_old_result() {
+    both(|db| async move {
+        let s = db.session().await;
+        let id = result_id(&run(&s, MILLION).await.ok());
+        run(&s, "select 1").await.ok();
+        assert_eq!(failure(&rows(&s, id, 0).await), "expired");
+        assert_eq!(s.count(id).await.unwrap_err().kind, FailKind::Expired);
+        assert_eq!(s.cell(id, 0, 0).await.unwrap_err().kind, FailKind::Expired);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn paging_works_inside_a_user_transaction() {
+    both(|db| async move {
+        let s = db.session().await;
+        run(&s, "begin; create table t as select generate_series(1,600) a").await.ok();
+        let id = result_id(&run(&s, "select * from t").await.ok());
+        assert_eq!(rows(&s, id, 500).await.ok().rows().len(), 100);
+        run(&s, "select * from t").await.ok();
+        run(&s, "rollback").await.ok();
+        assert!(run(&s, "select * from t").await.all("failed").len() == 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancel_stops_pg_sleep() {
+    both(|db| async move {
+        let s = db.session().await;
+        let started = Instant::now();
+        let (out, ()) = tokio::join!(run(&s, "select pg_sleep(30)"), async {
+            sleep(Duration::from_millis(200)).await;
+            s.cancel().await.unwrap();
+        });
+        assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        s.cancel().await.unwrap(); // nothing runs, so this must not harm the next statement
+        run(&s, "select pg_sleep(0.1)").await.ok();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancel_during_paging_recovers() {
+    both(|db| async move {
+        let s = db.session().await;
+        let sql = "select g, case when g > 500 then pg_sleep(30) end from generate_series(1,600) g";
+        let id = result_id(&run(&s, sql).await.ok());
+        let (out, ()) = tokio::join!(rows(&s, id, 500), async {
+            sleep(Duration::from_millis(200)).await;
+            s.cancel().await.unwrap();
+        });
+        assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
+        assert_eq!(s.tx(), Tx::Auto);
+        assert_eq!(failure(&rows(&s, id, 0).await), "expired");
+        run(&s, "select 1").await.ok();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dropped_receiver_cancels_query() {
+    both(|db| async move {
+        let s = db.session().await;
+        for script in ["select pg_sleep(30)", "do $$ begin perform pg_sleep(30); end $$"] {
+            let (sender, receiver) = mpsc::channel(64);
+            let task = tokio::spawn({
+                let s = s.clone();
+                async move { s.run(script, sender).await }
+            });
+            sleep(Duration::from_millis(200)).await;
+            assert_eq!(backends(&db).await, ["active"]);
+            drop(receiver);
+            eventually(|| async { backends(&db).await == ["idle"] }).await;
+            task.await.unwrap();
+            run(&s, "select 1").await.ok();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn abandoned_page_keeps_the_result() {
+    both(|db| async move {
+        let s = db.session().await;
+        let id = result_id(&run(&s, MILLION).await.ok());
+        let (sender, receiver) = mpsc::channel(1);
+        drop(receiver);
+        s.rows(id, 5000, sender).await;
+        assert_eq!(rows(&s, id, 0).await.ok().rows()[0], &json!(["1"]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idle_cursor_closes() {
+    both(|db| async move {
+        let r = registry(200, 60_000);
+        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let id = result_id(&run(&s, MILLION).await.ok());
+        assert_eq!(backends(&db).await, ["idle in transaction"]);
+        eventually(|| async { backends(&db).await == ["idle"] }).await;
+        assert_eq!(failure(&rows(&s, id, 0).await), "expired");
+
+        run(&s, "begin").await.ok();
+        let id = result_id(&run(&s, MILLION).await.ok());
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(failure(&rows(&s, id, 0).await), "expired");
+        assert_eq!(s.tx(), Tx::Open);
+        run(&s, "commit").await.ok();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idle_session_rolls_back_unless_pinged() {
+    both(|db| async move {
+        db.client().await.batch_execute("create table t(a int)").await.unwrap();
+        let r = registry(60_000, 400);
+        let idle = r.get_or_open("idle", &db.config).await.unwrap();
+        let kept = r.get_or_open("kept", &db.config).await.unwrap();
+        run(&idle, "begin; insert into t values (1)").await.ok();
+        run(&kept, "begin; insert into t values (2)").await.ok();
+        drop((idle, kept));
+        for _ in 0..10 {
+            sleep(Duration::from_millis(100)).await;
+            r.ping(&["kept".into(), "unknown".into()]);
+        }
+        assert!(r.get("idle").is_none());
+        run(&r.get("kept").unwrap(), "commit").await.ok();
+        let row = db.client().await.query_one("select array_agg(a) from t", &[]).await.unwrap();
+        assert_eq!(row.get::<_, Vec<i32>>(0), [2]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_a_tab_stops_its_query() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let task = tokio::spawn(async move { run(&s, "select pg_sleep(30)").await });
+        sleep(Duration::from_millis(200)).await;
+        r.close("tab").await;
+        assert!(r.get("tab").is_none());
+        task.await.unwrap();
+        eventually(|| async { backends(&db).await.is_empty() }).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sessions_are_reused_only_for_the_same_connection() {
+    both(|mut db| async move {
+        let r = registry(60_000, 60_000);
+        let first = r.get_or_open("tab", &db.config).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &r.get_or_open("tab", &db.config).await.unwrap()));
+        db.config.read_only = true;
+        assert!(!Arc::ptr_eq(&first, &r.get_or_open("tab", &db.config).await.unwrap()));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn backend_termination_is_reported() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        run(&s, "set idle_in_transaction_session_timeout = 200").await.ok();
+        let id = result_id(&run(&s, MILLION).await.ok());
+        sleep(Duration::from_millis(600)).await;
+        let started = Instant::now();
+        let out = rows(&s, id, 500).await;
+        assert_eq!(failure(&out), "connection");
+        let message = out.one("failed")["error"]["message"].as_str().unwrap().to_owned();
+        assert!(message.contains("idle-in-transaction"), "{message}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let fresh = r.get_or_open("tab", &db.config).await.unwrap();
+        run(&fresh, "begin").await.ok();
+        db.client()
+            .await
+            .batch_execute(
+                "select pg_terminate_backend(pid) from pg_stat_activity
+                 where application_name = 'Rustgres' and datname = current_database()",
+            )
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(failure(&run(&fresh, "select 1").await), "connection");
+        assert_eq!(fresh.tx(), Tx::Auto);
+        run(&r.get_or_open("tab", &db.config).await.unwrap(), "select 1").await.ok();
+    })
+    .await;
+}

@@ -130,6 +130,8 @@ pub enum FailKind {
     Refused,
     /// Rustgres does not support the statement.
     Rejected,
+    /// The result is closed. Running the query again gives a new one.
+    Expired,
 }
 
 #[derive(Debug, Clone, Serialize)]

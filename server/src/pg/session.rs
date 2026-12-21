@@ -14,7 +14,7 @@ use std::{
         Arc, Mutex as SyncMutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, mpsc};
 use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, SimpleQueryRow, error::SqlState};
@@ -68,6 +68,9 @@ struct State {
 }
 
 struct Cursor {
+    /// Absent when no more rows can be asked for.
+    result_id: Option<u64>,
+    last_used: Instant,
     /// Whether Rustgres opened the transaction that holds the cursor.
     owns_tx: bool,
 }
@@ -85,7 +88,18 @@ impl Session {
         })
     }
 
+    pub fn is_lost(&self) -> bool {
+        self.client.is_closed()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.state.try_lock().is_err()
+    }
+
     pub fn tx(&self) -> Tx {
+        if self.is_lost() {
+            return Tx::Auto;
+        }
         *self.tx.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -248,8 +262,8 @@ impl Session {
             forward_notices(state, out).await?;
             return result;
         }
-        state.cursor = Some(Cursor { owns_tx });
         let result_id = last.then(|| NEXT_RESULT.fetch_add(1, Ordering::Relaxed));
+        state.cursor = Some(Cursor { result_id, last_used: Instant::now(), owns_tx });
         send(out, Event::Columns { index, result_id, columns }).await?;
         let fetch = format!("FETCH {PAGE} FROM {CURSOR}");
         let rows = match self.stream(state, &fetch, PAGE, None, out).await {
@@ -362,7 +376,7 @@ impl Session {
 
     async fn failed_fetch(&self, state: &mut State, fail: PgFail) -> PgFail {
         match state.cursor.take() {
-            Some(Cursor { owns_tx: true }) => {
+            Some(Cursor { owns_tx: true, .. }) => {
                 let _ = self.exec("ROLLBACK").await;
             }
             _ => self.set_tx(Tx::Failed),
@@ -379,10 +393,120 @@ impl Session {
     /// Stops work whose reader has gone.
     async fn abandon(&self, state: &mut State) {
         let _ = self.cancel.cancel_query(self.tls.clone()).await;
-        if let Some(Cursor { owns_tx: true }) = state.cursor.take() {
-            let _ = self.exec("ROLLBACK").await;
-        } else if self.tx() != Tx::Auto && self.exec("SELECT 1").await.is_err() {
+        let check = match state.cursor.take() {
+            Some(Cursor { owns_tx: true, .. }) => {
+                let _ = self.exec("ROLLBACK").await;
+                return;
+            }
+            Some(_) => format!("CLOSE {CURSOR}"),
+            None => "SELECT 1".into(),
+        };
+        // The cancel request may have arrived too late to fail the user's transaction.
+        if self.tx() != Tx::Auto && self.exec(&check).await.is_err() {
             self.set_tx(Tx::Failed);
+        }
+    }
+
+    /// Sends one page of an open result, starting at `offset`.
+    pub async fn rows(&self, result_id: u64, offset: u64, out: Out) {
+        let state = &mut *self.state.lock().await;
+        let started = Instant::now();
+        let result = async {
+            self.use_cursor(state, result_id)?;
+            self.exec(&format!("MOVE ABSOLUTE {offset} IN {CURSOR}"))
+                .await
+                .map_err(|e| self.fail(e))?;
+            self.stream(state, &format!("FETCH {PAGE} FROM {CURSOR}"), PAGE, None, &out).await
+        };
+        let event = match result.await {
+            Ok(rows) => {
+                let ms = started.elapsed().as_millis() as u64;
+                let end = if rows < PAGE { End::All } else { End::More };
+                Event::Done { index: 0, rows, ms, end }
+            }
+            // The browser scrolled on. The unread rows are discarded and the result stays open.
+            Err(Stop::Closed) => return,
+            Err(Stop::Fail(fail)) => {
+                Event::Failed { index: 0, error: self.failed_page(state, fail).await }
+            }
+        };
+        let _ = out.send(event).await;
+        let _ = out.send(Event::Tx { state: self.tx() }).await;
+    }
+
+    /// Counts all rows of an open result, which makes Postgres run the query to its end.
+    pub async fn count(&self, result_id: u64) -> Result<u64, PgFail> {
+        let state = &mut *self.state.lock().await;
+        self.use_cursor(state, result_id)?;
+        let count = format!("MOVE ABSOLUTE 0 IN {CURSOR}; MOVE FORWARD ALL IN {CURSOR}");
+        let messages = match self.client.simple_query(&count).await {
+            Ok(messages) => messages,
+            Err(e) => return Err(self.failed_page(state, self.fail(e)).await),
+        };
+        let counts = messages.iter().filter_map(|message| match message {
+            SimpleQueryMessage::CommandComplete(count) => Some(*count),
+            _ => None,
+        });
+        Ok(counts.last().unwrap_or(0))
+    }
+
+    /// The full value of one cell. Rows and columns count from 0.
+    pub async fn cell(
+        &self,
+        result_id: u64,
+        row: u64,
+        column: usize,
+    ) -> Result<Option<String>, PgFail> {
+        let state = &mut *self.state.lock().await;
+        self.use_cursor(state, result_id)?;
+        let fetch = format!("FETCH ABSOLUTE {} FROM {CURSOR}", row.saturating_add(1));
+        let messages = match self.client.simple_query(&fetch).await {
+            Ok(messages) => messages,
+            Err(e) => return Err(self.failed_page(state, self.fail(e)).await),
+        };
+        let found = messages.iter().find_map(|message| match message {
+            SimpleQueryMessage::Row(row) if column < row.len() => Some(row.try_get(column)),
+            _ => None,
+        });
+        let value = found.ok_or_else(|| rejected("The result has no such cell."))??;
+        Ok(value.map(str::to_owned))
+    }
+
+    /// Stops the running statement, if there is one.
+    pub async fn cancel(&self) -> Result<(), PgFail> {
+        // Postgres would apply a late request to whichever statement runs next.
+        if !self.is_busy() {
+            return Ok(());
+        }
+        Ok(self.cancel.cancel_query(self.tls.clone()).await?)
+    }
+
+    /// Closes the open result when it has not been used for `limit`.
+    pub async fn close_idle_cursor(&self, limit: Duration) {
+        let Ok(mut state) = self.state.try_lock() else { return };
+        if state.cursor.as_ref().is_some_and(|cursor| cursor.last_used.elapsed() >= limit) {
+            let _ = self.close_cursor(&mut state).await;
+        }
+    }
+
+    fn use_cursor(&self, state: &mut State, result_id: u64) -> Result<(), PgFail> {
+        match &mut state.cursor {
+            Some(cursor) if cursor.result_id == Some(result_id) => {
+                cursor.last_used = Instant::now();
+                Ok(())
+            }
+            _ => Err(PgFail::new(
+                FailKind::Expired,
+                "This result is closed. Run the query again to load more rows.",
+            )),
+        }
+    }
+
+    /// Cleans up when reading an open result failed. An expired result needs no cleaning.
+    async fn failed_page(&self, state: &mut State, fail: PgFail) -> PgFail {
+        match fail.kind {
+            FailKind::Expired => fail,
+            _ => self.failed_fetch(state, fail).await,
         }
     }
 
