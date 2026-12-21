@@ -1,0 +1,372 @@
+//! Splits SQL scripts and classifies statements without parsing them fully.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Returns rows that a cursor can page through.
+    Cursor,
+    Direct,
+    Begin,
+    End {
+        chain: bool,
+    },
+    Rollback {
+        chain: bool,
+    },
+    RollbackTo,
+    /// `COPY` over the client connection, which Rustgres does not support.
+    CopyStdio,
+}
+
+/// `start` and `end` are UTF-16 offsets into the script, as browsers count them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Statement {
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+    pub kind: Kind,
+}
+
+#[derive(Debug, PartialEq)]
+enum Token {
+    /// An unquoted word, in lower case.
+    Word(String),
+    Symbol(char),
+    /// A literal, quoted name or number.
+    Other,
+}
+
+struct Scanner<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl Scanner<'_> {
+    fn rest(&self) -> &str {
+        &self.text[self.at..]
+    }
+
+    fn take_while(&mut self, accept: impl Fn(char) -> bool) {
+        let rest = self.rest();
+        self.at += rest.find(|c| !accept(c)).unwrap_or(rest.len());
+    }
+
+    /// Moves past the next `end`, or to the end of the text when there is none.
+    fn skip_past(&mut self, end: &str) {
+        let rest = self.rest();
+        self.at += rest.find(end).map_or(rest.len(), |i| i + end.len());
+    }
+
+    fn quoted(&mut self, quote: char, backslash: bool) {
+        self.at += 1;
+        while let Some(c) = self.rest().chars().next() {
+            self.at += c.len_utf8();
+            if backslash && c == '\\' {
+                self.at += self.rest().chars().next().map_or(0, char::len_utf8);
+            } else if c == quote {
+                if !self.rest().starts_with(quote) {
+                    return;
+                }
+                self.at += 1;
+            }
+        }
+    }
+
+    fn block_comment(&mut self) {
+        let mut depth = 0;
+        while !self.rest().is_empty() {
+            if self.rest().starts_with("/*") {
+                depth += 1;
+                self.at += 2;
+            } else if self.rest().starts_with("*/") {
+                depth -= 1;
+                self.at += 2;
+                if depth == 0 {
+                    return;
+                }
+            } else {
+                self.at += self.rest().chars().next().map_or(0, char::len_utf8);
+            }
+        }
+    }
+
+    /// The `$tag$` at the current position, if there is one.
+    fn dollar_tag(&self) -> Option<String> {
+        let rest = &self.rest()[1..];
+        let end = rest.find(|c: char| !is_word(c) || c == '$')?;
+        let starts_with_digit = rest.starts_with(|c: char| c.is_ascii_digit());
+        (rest[end..].starts_with('$') && !starts_with_digit).then(|| format!("${}$", &rest[..end]))
+    }
+}
+
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()
+}
+
+/// Yields each token with its start and end, skipping spaces and comments.
+impl Iterator for Scanner<'_> {
+    type Item = (Token, usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            self.take_while(char::is_whitespace);
+            if self.rest().starts_with("--") {
+                self.skip_past("\n");
+            } else if self.rest().starts_with("/*") {
+                self.block_comment();
+            } else {
+                break;
+            }
+        }
+        let start = self.at;
+        let c = self.rest().chars().next()?;
+        let token = match c {
+            '\'' | '"' => {
+                self.quoted(c, false);
+                Token::Other
+            }
+            '$' => match self.dollar_tag() {
+                Some(tag) => {
+                    self.at += tag.len();
+                    self.skip_past(&tag);
+                    Token::Other
+                }
+                None => {
+                    self.at += 1;
+                    Token::Symbol('$')
+                }
+            },
+            _ if c.is_ascii_digit() => {
+                self.take_while(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+                Token::Other
+            }
+            _ if is_word(c) => {
+                self.take_while(is_word);
+                let word = self.text[start..self.at].to_lowercase();
+                if word == "e" && self.rest().starts_with('\'') {
+                    self.quoted('\'', true);
+                    Token::Other
+                } else {
+                    Token::Word(word)
+                }
+            }
+            _ => {
+                self.at += c.len_utf8();
+                Token::Symbol(c)
+            }
+        };
+        Some((token, start, self.at))
+    }
+}
+
+pub fn split(script: &str) -> Vec<Statement> {
+    let mut statements = Vec::new();
+    let mut utf16 = Utf16 { text: script, byte: 0, units: 0 };
+    let mut begin = 0;
+    let mut words: Vec<String> = Vec::new(); // words outside parentheses
+    let mut empty = true;
+    let mut parens = 0usize;
+    let mut blocks = 0usize; // open blocks inside a BEGIN ATOMIC body
+
+    let mut finish = |from: usize, to: usize, words: &[String]| {
+        let raw = &script[from..to];
+        let from = from + (raw.len() - raw.trim_start().len());
+        let text = raw.trim();
+        let start = utf16.advance(from);
+        let end = utf16.advance(from + text.len());
+        statements.push(Statement { text: text.to_owned(), start, end, kind: classify(words) });
+    };
+
+    for (token, start, end) in (Scanner { text: script, at: 0 }) {
+        match token {
+            Token::Symbol(';') if parens == 0 && blocks == 0 => {
+                if !empty {
+                    finish(begin, start, &words);
+                }
+                begin = end;
+                words.clear();
+                empty = true;
+                continue;
+            }
+            Token::Symbol('(') => parens += 1,
+            Token::Symbol(')') => parens = parens.saturating_sub(1),
+            Token::Word(word) => {
+                if blocks > 0 {
+                    match word.as_str() {
+                        "case" | "begin" => blocks += 1,
+                        "end" => blocks -= 1,
+                        _ => {}
+                    }
+                } else if word == "atomic"
+                    && words.first().is_some_and(|w| w == "create")
+                    && words.last().is_some_and(|w| w == "begin")
+                {
+                    blocks = 1;
+                }
+                // The first word counts even inside parentheses: `(select 1)`.
+                if parens == 0 || words.is_empty() {
+                    words.push(word);
+                }
+            }
+            _ => {}
+        }
+        empty = false;
+    }
+    if !empty {
+        finish(begin, script.len(), &words);
+    }
+    statements
+}
+
+/// Converts increasing byte offsets to UTF-16 offsets in one pass.
+struct Utf16<'a> {
+    text: &'a str,
+    byte: usize,
+    units: usize,
+}
+
+impl Utf16<'_> {
+    fn advance(&mut self, to: usize) -> usize {
+        self.units += self.text[self.byte..to].encode_utf16().count();
+        self.byte = to;
+        self.units
+    }
+}
+
+fn classify(words: &[String]) -> Kind {
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let has = |word: &str| words.contains(&word);
+    let pair = |a: &str, b: &str| words.windows(2).any(|w| w == [a, b]);
+    let chain = pair("and", "chain");
+    match words.as_slice() {
+        ["select" | "values" | "table", ..] if !has("into") => Kind::Cursor,
+        ["with", ..] if !["insert", "update", "delete", "merge", "into"].into_iter().any(has) => {
+            Kind::Cursor
+        }
+        ["begin", ..] | ["start", "transaction", ..] => Kind::Begin,
+        ["commit" | "rollback", "prepared", ..] => Kind::Direct,
+        ["commit" | "end", ..] => Kind::End { chain },
+        ["prepare", "transaction", ..] => Kind::End { chain: false },
+        ["rollback" | "abort", "to", ..] | ["rollback", _, "to", ..] => Kind::RollbackTo,
+        ["rollback" | "abort", ..] => Kind::Rollback { chain },
+        ["copy", ..] if pair("from", "stdin") || pair("to", "stdout") => Kind::CopyStdio,
+        _ => Kind::Direct,
+    }
+}
+
+pub fn is_ddl(text: &str) -> bool {
+    let first = Scanner { text, at: 0 }.next();
+    matches!(first, Some((Token::Word(word), ..))
+        if ["create", "alter", "drop", "comment", "import"].contains(&word.as_str()))
+}
+
+/// Maps a position reported by Postgres (1-based, in characters) to a script offset.
+pub fn utf16_offset(statement: &Statement, char_position: u32) -> usize {
+    let before = (char_position as usize).saturating_sub(1);
+    statement.start + statement.text.chars().take(before).map(char::len_utf16).sum::<usize>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(s: &str) -> Vec<String> {
+        split(s).into_iter().map(|x| x.text).collect()
+    }
+
+    #[test]
+    fn splits_only_on_real_semicolons() {
+        assert_eq!(texts("select ';'; select 2"), ["select ';'", "select 2"]);
+        assert_eq!(texts(r#"select 1 as "a;b"; select 2"#).len(), 2);
+        assert_eq!(texts(r"select E'\';'; select 2").len(), 2);
+        assert_eq!(texts(r"select '\'; select 2").len(), 2);
+        assert_eq!(texts("select 'it''s;'; select 2").len(), 2);
+        assert_eq!(texts("select $x$ ; $$ ; $x$; select 2").len(), 2);
+        assert_eq!(texts("select 1 /* ; /* ; */ ; */; select 2").len(), 2);
+        assert_eq!(texts("select 1 -- ;\n; -- only a comment\n;"), ["select 1 -- ;"]);
+        assert_eq!(texts("select a$1$b, 1; select 2").len(), 2);
+        assert_eq!(texts("select $1; select 2").len(), 2);
+        assert_eq!(
+            texts("create rule r as on insert to t do (select 1; select 2); select 3").len(),
+            2
+        );
+    }
+
+    #[test]
+    fn keeps_begin_atomic_bodies_whole() {
+        let f = "create function f() returns int begin atomic select 1; \
+                 select case when true then 2 end; end";
+        assert_eq!(texts(&format!("{f}; select 3")), [f, "select 3"]);
+        assert_eq!(texts("begin; select 1; end").len(), 3);
+    }
+
+    #[test]
+    fn classifies() {
+        let end = |chain| Kind::End { chain };
+        for (sql, kind) in [
+            ("select 1", Kind::Cursor),
+            ("/* c */ (select 1)", Kind::Cursor),
+            ("SELECT 1", Kind::Cursor),
+            ("values (1)", Kind::Cursor),
+            ("table t", Kind::Cursor),
+            ("with a as (select 1) select * from a", Kind::Cursor),
+            ("with a as (select 1) insert into t select * from a", Kind::Direct),
+            ("with a as (select 1) delete from t", Kind::Direct),
+            ("with a as (insert into t values (1) returning b) select * from a", Kind::Cursor),
+            ("select 1 into t", Kind::Direct),
+            ("select (select 1 as \"into\")", Kind::Cursor),
+            ("vacuum", Kind::Direct),
+            ("update t set a = 1", Kind::Direct),
+            ("begin", Kind::Begin),
+            ("start transaction", Kind::Begin),
+            ("commit", end(false)),
+            ("end", end(false)),
+            ("prepare transaction 'x'", end(false)),
+            ("commit prepared 'x'", Kind::Direct),
+            ("commit and chain", end(true)),
+            ("commit and no chain", end(false)),
+            ("abort", Kind::Rollback { chain: false }),
+            ("rollback and chain", Kind::Rollback { chain: true }),
+            ("rollback to savepoint a", Kind::RollbackTo),
+            ("rollback work to a", Kind::RollbackTo),
+            ("copy t from stdin", Kind::CopyStdio),
+            ("copy (select 1) to stdout", Kind::CopyStdio),
+            ("copy t from '/tmp/x'", Kind::Direct),
+        ] {
+            assert_eq!(split(sql)[0].kind, kind, "{sql}");
+        }
+    }
+
+    #[test]
+    fn offsets_are_utf16() {
+        let script = "select '😀'; select é x";
+        let s = &split(script)[1];
+        assert_eq!((s.start, s.end), (13, 23));
+        assert_eq!(utf16_offset(s, 8), 20);
+        let s = &split("select '😀é', nope")[0];
+        assert_eq!(utf16_offset(s, 14), 14);
+        assert_eq!(utf16_offset(s, 999), s.end);
+    }
+
+    #[test]
+    fn unfinished_input_is_one_statement() {
+        for sql in [
+            "select 'a; select 2",
+            "select \"a; b",
+            "select $$a; b",
+            "select /* a; b",
+            "select E'\\",
+        ] {
+            assert_eq!(split(sql).len(), 1, "{sql}");
+        }
+        assert!(split("").is_empty());
+        assert!(split(" ;; \n").is_empty());
+    }
+
+    #[test]
+    fn recognises_ddl() {
+        assert!(is_ddl("-- x\nCREATE table t()"));
+        assert!(is_ddl("drop table t"));
+        assert!(!is_ddl("select 'create'"));
+        assert!(!is_ddl(""));
+    }
+}
