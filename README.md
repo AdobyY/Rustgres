@@ -77,6 +77,12 @@ docker run --rm -v rustgres:/data -v "$PWD":/backup alpine tar czf /backup/rustg
 docker start rustgres
 ```
 
+To restore it, unpack the file into an empty volume before starting Rustgres:
+
+```sh
+docker run --rm -v rustgres:/data -v "$PWD":/backup alpine tar xzf /backup/rustgres.tar.gz -C /data
+```
+
 With Compose, the volume is named `rustgres_rustgres`, and the commands to stop
 and start are `docker compose stop` and `docker compose start`.
 
