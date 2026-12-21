@@ -18,7 +18,7 @@
   });
 
   function keys(event: KeyboardEvent) {
-    if (event.key === "Escape" && !event.defaultPrevented && tab?.running) report(tab.cancel());
+    if (event.key === "Escape" && !event.defaultPrevented && (tab?.running || tab?.exporting)) report(tab.cancel());
   }
 </script>
 

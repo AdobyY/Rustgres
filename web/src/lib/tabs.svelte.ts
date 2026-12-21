@@ -5,6 +5,7 @@ import {
 import { app, ask, report } from "./app.svelte";
 import { catalog, type CatalogObject } from "./catalog.svelte";
 import { PAGE, PageCache } from "./grid/pages";
+import { incomplete, saveBlob, saveLink, type Format } from "./export";
 import { hasRows, Table } from "./table.svelte";
 
 const SAVE_DELAY = 500;
@@ -80,6 +81,14 @@ export class Result {
     return this.canPage ? this.pages.row(index) : this.rows[index];
   }
 
+  /** Every row the browser holds, in order. */
+  held(): Cell[][] {
+    if (!this.canPage) return this.rows;
+    const rows: Cell[][] = [];
+    for (let i = 0; this.pages.row(i); i++) rows.push(this.pages.row(i)!);
+    return rows;
+  }
+
   /** Shows rows while the statement is still running. */
   draw(rows: Cell[][]) {
     this.rows = rows;
@@ -146,6 +155,7 @@ export class Tab {
   revision: number;
   tx = $state<Tx>("auto");
   running = $state(false);
+  exporting = $state(false);
   results = $state<Result[]>([]);
   shown = $state<Result>();
   pane = $state<Pane>("result");
@@ -325,7 +335,31 @@ export class Tab {
     }
   }
 
+  /** Saves the result on screen as a file. */
+  async export(format: Format) {
+    const result = this.shown;
+    if (!result || this.running || this.exporting) return;
+    const name = this.object?.name ?? this.title;
+    if (!result.canOpenCells) {
+      const missing = incomplete(result);
+      if (missing && !(await ask({ title: "Export an incomplete result?", text: missing, confirm: "Export anyway" }))) return;
+      const rows = result.held().map((row) => row.slice(0, result.columns.length));
+      const file = await request("POST", "/export", { format, name, columns: result.columns, rows });
+      return saveBlob(await file.blob(), `${name}.${format}`);
+    }
+    const key = crypto.randomUUID();
+    this.exporting = true;
+    try {
+      saveLink(`/api/tabs/${this.id}/results/${result.resultId}/export?${new URLSearchParams({ format, name, key })}`);
+      const end = await api<{ rows: number; error: string | null } | null>("GET", `/tabs/${this.id}/exports/${key}`);
+      if (end?.error) app.notice = `The export is incomplete: ${end.error}`;
+    } finally {
+      this.exporting = false;
+    }
+  }
+
   async cancel() {
+    if (this.exporting) await api("POST", `/tabs/${this.id}/cancel`);
     // A request that arrives before the statement starts has no effect, so repeat it.
     while (this.running) {
       await api("POST", `/tabs/${this.id}/cancel`);
