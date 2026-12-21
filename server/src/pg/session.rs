@@ -4,6 +4,7 @@
 
 use super::{
     connect::{ConnConfig, Connected},
+    edit::ApplyFail,
     event::{Cell, ColumnInfo, End, Event, FailKind, LONG_VALUES, PgFail, Tx, char_position},
 };
 use crate::sql::{self, Kind, Statement};
@@ -132,6 +133,17 @@ impl Session {
 
     /// Runs statements in order and stops at the first failure.
     pub async fn run(&self, script: &str, out: Out) {
+        self.run_all(&sql::split(script), out).await;
+    }
+
+    /// Runs one query as it is. Text that holds several statements is refused, not split.
+    pub async fn browse(&self, query: String, out: Out) {
+        let end = query.encode_utf16().count();
+        let statement = Statement { text: query, start: 0, end, kind: Kind::Cursor };
+        self.run_all(&[statement], out).await;
+    }
+
+    async fn run_all(&self, statements: &[Statement], out: Out) {
         let state = &mut *self.state.lock().await;
         if self.reopened.swap(false, Ordering::Relaxed) {
             let message = "The connection had closed and was reopened. Temporary tables and \
@@ -139,7 +151,6 @@ impl Session {
             let notice = Event::Notice { severity: "WARNING".into(), message: message.into() };
             let _ = out.send(notice).await;
         }
-        let statements = sql::split(script);
         for (index, statement) in statements.iter().enumerate() {
             let last = index + 1 == statements.len();
             match self.statement(state, index, statement, last, &out).await {
@@ -537,6 +548,39 @@ impl Session {
         });
         let value = found.ok_or_else(|| rejected("The result has no such cell."))??;
         Ok(value.map(str::to_owned))
+    }
+
+    /// Applies statements that must each affect exactly one row. If any does not, none applies.
+    pub async fn apply(&self, statements: &[String]) -> Result<(), ApplyFail> {
+        let state = &mut *self.state.lock().await;
+        let error = |index| move |error: PgFail| ApplyFail::Error { index, error: Box::new(error) };
+        self.close_cursor(state).await.map_err(error(0))?;
+        if self.tx() != Tx::Auto {
+            let message = "Commit or roll back the open transaction first.";
+            return Err(error(0)(rejected(message)));
+        }
+        self.exec("BEGIN").await.map_err(|e| error(0)(self.fail(e)))?;
+        for (index, statement) in statements.iter().enumerate() {
+            let failed = match self.client.simple_query(statement).await {
+                Ok(messages) => {
+                    let one = |m: &_| matches!(m, SimpleQueryMessage::CommandComplete(1));
+                    if messages.iter().any(one) {
+                        continue;
+                    }
+                    ApplyFail::Conflict { index }
+                }
+                Err(e) => error(index)(self.fail(e)),
+            };
+            self.roll_back().await;
+            return Err(failed);
+        }
+        // Deferred constraints are checked here.
+        if let Err(e) = self.exec("COMMIT").await {
+            let fail = self.fail(e);
+            self.roll_back().await;
+            return Err(error(statements.len().saturating_sub(1))(fail));
+        }
+        Ok(())
     }
 
     /// Stops the running statement, if there is one.

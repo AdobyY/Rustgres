@@ -1,0 +1,348 @@
+mod common;
+
+use common::{TestDb, app::App, both, collect};
+use rustgres::pg::{
+    catalog::{self, TableMeta},
+    edit::{ApplyFail, Change, Sort, edit_sql, not_editable, select_sql},
+    event::Tx,
+};
+use serde_json::{Value, json};
+
+async fn meta(db: &TestDb, table: &str) -> TableMeta {
+    let client = catalog::open(&db.config).await.unwrap();
+    catalog::table_meta(&client, "public", table).await.unwrap()
+}
+
+fn changes(value: Value) -> Vec<Change> {
+    serde_json::from_value(value).unwrap()
+}
+
+fn update(key: &str, xmin: &str, set: Value) -> Value {
+    json!({ "type": "update", "key": [key], "xmin": xmin, "set": set })
+}
+
+async fn xmin(db: &TestDb, table: &str, id: i32) -> String {
+    let sql = format!("select xmin::text from {table} where id = {id}");
+    db.client().await.query_one(&sql, &[]).await.unwrap().get(0)
+}
+
+async fn values(db: &TestDb, sql: &str) -> Vec<String> {
+    db.client().await.query(sql, &[]).await.unwrap().iter().map(|row| row.get(0)).collect()
+}
+
+#[tokio::test]
+async fn sql_is_exact() {
+    both(|db| async move {
+        db.client()
+            .await
+            .batch_execute(
+                r#"create table t(id int primary key, "na""me" text, n int,
+                     auto int generated always as identity, twice int generated always as (n * 2) stored)"#,
+            )
+            .await
+            .unwrap();
+        let meta = meta(&db, "t").await;
+        let sql = |change: Value| edit_sql(&meta, &changes(json!([change]))).map(|mut s| s.remove(0));
+        assert_eq!(
+            sql(update("7", "123", json!({ "na\"me": "O'Brien" }))).unwrap(),
+            r#"UPDATE "public"."t" SET "na""me" = 'O''Brien' WHERE "id" = '7' AND xmin = '123'"#
+        );
+        assert_eq!(
+            sql(update("7", "123", json!({ "na\"me": null, "n": "1" }))).unwrap(),
+            r#"UPDATE "public"."t" SET "na""me" = NULL, "n" = '1' WHERE "id" = '7' AND xmin = '123'"#
+        );
+        assert_eq!(
+            sql(json!({ "type": "insert", "values": { "id": "1", "na\"me": "a\\b" } })).unwrap(),
+            r#"INSERT INTO "public"."t" ("id", "na""me") VALUES ('1', E'a\\b')"#
+        );
+        assert_eq!(
+            sql(json!({ "type": "insert", "values": {} })).unwrap(),
+            r#"INSERT INTO "public"."t" DEFAULT VALUES"#
+        );
+        assert_eq!(
+            sql(json!({ "type": "delete", "key": ["7"], "xmin": "123" })).unwrap(),
+            r#"DELETE FROM "public"."t" WHERE "id" = '7' AND xmin = '123'"#
+        );
+        for (column, set) in [("gone", json!({ "gone": "1" })), ("auto", json!({ "auto": "1" })),
+            ("twice", json!({ "twice": "1" }))]
+        {
+            let error = sql(update("7", "123", set)).unwrap_err();
+            assert!(error.contains(column), "{error}");
+        }
+        assert!(sql(json!({ "type": "delete", "key": [], "xmin": "1" })).is_err());
+        assert!(sql(update("7", "1", json!({}))).is_err());
+        assert!(edit_sql(&meta, &[]).is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn table_queries_filter_and_sort() {
+    both(|db| async move {
+        db.client()
+            .await
+            .batch_execute(
+                "create table t(id int primary key, a int); insert into t values (1, 5), (2, 1), (3, 9), (4, 1);
+                 create view v as select * from t",
+            )
+            .await
+            .unwrap();
+        let s = db.session().await;
+        let table = meta(&db, "t").await;
+        let sort = |column: &str, descending| Some(Sort { column: column.into(), descending });
+        let ids = async |filter: Option<&str>, sort: Option<Sort>| -> Vec<String> {
+            let sql = select_sql(&table, true, filter, sort.as_ref()).unwrap();
+            let out = collect(|out| s.browse(sql, out)).await.ok();
+            out.rows().iter().map(|row| row[0].as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(ids(None, None).await, ["1", "2", "3", "4"]);
+        assert_eq!(ids(None, sort("a", true)).await, ["3", "1", "2", "4"]);
+        assert_eq!(ids(Some("a > 1 -- note"), sort("a", false)).await, ["1", "3"]);
+        assert_eq!(ids(Some("  "), sort("id", true)).await, ["4", "3", "2", "1"]);
+        assert!(select_sql(&table, true, None, sort("nope", true).as_ref()).is_err());
+
+        let attack = select_sql(&table, true, Some("true); drop table t; --"), None).unwrap();
+        let out = collect(|out| s.browse(attack, out)).await;
+        assert_eq!(out.all("failed").len(), 1);
+        assert_eq!(s.tx(), Tx::Auto);
+        assert_eq!(values(&db, "select count(*)::text from t").await, ["4"]);
+
+        let view = meta(&db, "v").await;
+        let sql = select_sql(&view, false, None, None).unwrap();
+        let out = collect(|out| s.browse(sql, out)).await.ok();
+        assert_eq!(out.one("columns")["columns"].as_array().unwrap().len(), 2);
+    })
+    .await;
+}
+
+const PEOPLE: &str =
+    "create table t(id int primary key, name varchar(5) unique, n int check (n > 0));
+    insert into t values (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)";
+
+#[tokio::test]
+async fn apply_is_atomic() {
+    both(|db| async move {
+        db.client().await.batch_execute(PEOPLE).await.unwrap();
+        let (s, table) = (db.session().await, meta(&db, "t").await);
+        let [x1, x2] = [xmin(&db, "t", 1).await, xmin(&db, "t", 2).await];
+        let bad = json!([
+            update("1", &x1, json!({ "name": "z" })),
+            update("2", &x2, json!({ "n": "-1" }))
+        ]);
+        match s.apply(&edit_sql(&table, &changes(bad)).unwrap()).await {
+            Err(ApplyFail::Error { index: 1, error }) => {
+                assert_eq!(error.sqlstate.as_deref(), Some("23514"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(values(&db, "select name from t order by id").await, ["a", "b", "c"]);
+        assert_eq!(s.tx(), Tx::Auto);
+
+        let good = json!([
+            update("1", &x1, json!({ "name": "z", "n": null })),
+            { "type": "delete", "key": ["2"], "xmin": x2 },
+            { "type": "insert", "values": { "id": "9", "name": "new" } },
+        ]);
+        s.apply(&edit_sql(&table, &changes(good)).unwrap()).await.unwrap();
+        assert_eq!(values(&db, "select name from t order by id").await, ["z", "c", "new"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn too_long_values_are_errors() {
+    both(|db| async move {
+        db.client().await.batch_execute(PEOPLE).await.unwrap();
+        let (s, table) = (db.session().await, meta(&db, "t").await);
+        let long = json!([update("1", &xmin(&db, "t", 1).await, json!({ "name": "too long" }))]);
+        match s.apply(&edit_sql(&table, &changes(long)).unwrap()).await {
+            Err(ApplyFail::Error { index: 0, error }) => {
+                assert_eq!(error.sqlstate.as_deref(), Some("22001"));
+            }
+            other => panic!("{other:?}"),
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn changed_and_deleted_rows_conflict() {
+    both(|db| async move {
+        db.client().await.batch_execute(PEOPLE).await.unwrap();
+        let (s, table) = (db.session().await, meta(&db, "t").await);
+        let mut seen = Vec::new();
+        for id in 1..=3 {
+            seen.push(xmin(&db, "t", id).await);
+        }
+        db.client().await.batch_execute("update t set n = 7 where id = 2").await.unwrap();
+        db.client().await.batch_execute("delete from t where id = 3").await.unwrap();
+        for id in [2, 3] {
+            let edits = json!([
+                update("1", &seen[0], json!({ "n": "100" })),
+                update(&id.to_string(), &seen[id - 1], json!({ "n": "100" })),
+            ]);
+            let result = s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await;
+            assert!(matches!(result, Err(ApplyFail::Conflict { index: 1 })), "{result:?}");
+        }
+        assert_eq!(values(&db, "select n::text from t order by id").await, ["1", "7"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn values_of_every_type_survive() {
+    both(|db| async move {
+        db.client()
+            .await
+            .batch_execute(
+                "create type mood as enum ('ok', 'sad');
+                 create table t(id int primary key, j jsonb, b bytea, a text[], z timestamptz, m mood,
+                     n numeric, d double precision, s text);
+                 insert into t(id) values (1)",
+            )
+            .await
+            .unwrap();
+        let (s, table) = (db.session().await, meta(&db, "t").await);
+        let set = json!({
+            "j": r#"{"a": "it's \\ \"quoted\""}"#, "b": "\\xdeadbeef", "a": r#"{"a,b",NULL,"c\"d"}"#,
+            "z": "2026-12-21 10:11:12.123456+00", "m": "sad", "n": "12345678901234567890.123456789",
+            "d": "0.1", "s": "é\n😀 'x' \\n",
+        });
+        let edits = json!([update("1", &xmin(&db, "t", 1).await, set.clone())]);
+        s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await.unwrap();
+        let sql = select_sql(&table, true, None, None).unwrap();
+        let out = collect(|out| s.browse(sql, out)).await.ok();
+        for (i, column) in table.columns.iter().enumerate().skip(1) {
+            assert_eq!(out.rows()[0][i], set[&column.name], "{}", column.name);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn partitioned_tables_can_be_edited() {
+    both(|db| async move {
+        db.client()
+            .await
+            .batch_execute(
+                "create table t(id int primary key, n int) partition by range (id);
+                 create table t1 partition of t for values from (0) to (10);
+                 create table t2 partition of t for values from (10) to (20);
+                 insert into t values (1, 1), (11, 11)",
+            )
+            .await
+            .unwrap();
+        let (s, table) = (db.session().await, meta(&db, "t").await);
+        assert_eq!(not_editable(&table, false), None);
+        let sql = select_sql(&table, true, None, None).unwrap();
+        let out = collect(|out| s.browse(sql, out)).await.ok();
+        let seen = |row: usize| out.rows()[row][2].as_str().unwrap().to_owned();
+        let edits = json!([
+            // This moves the row to the other partition.
+            update("1", &seen(0), json!({ "id": "12" })),
+            update("11", &seen(1), json!({ "n": "5" })),
+        ]);
+        s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await.unwrap();
+        assert_eq!(values(&db, "select id || ':' || n from t order by id").await, ["11:5", "12:1"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reasons_for_being_read_only() {
+    both(|db| async move {
+        db.client()
+            .await
+            .batch_execute(
+                "create table keyed(id int primary key); create table bare(id int);
+                 create view v as select 1 id; create extension file_fdw;
+                 create server files foreign data wrapper file_fdw;
+                 create foreign table f(id int) server files options (filename '/dev/null')",
+            )
+            .await
+            .unwrap();
+        let reason =
+            async |table: &str, read_only| not_editable(&meta(&db, table).await, read_only);
+        assert_eq!(reason("keyed", false).await, None);
+        assert!(reason("keyed", true).await.unwrap().contains("read-only"));
+        assert!(reason("bare", false).await.unwrap().contains("primary key"));
+        assert!(reason("v", false).await.unwrap().contains("view"));
+        assert!(reason("f", false).await.unwrap().contains("foreign table"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_open_transaction_refuses_edits() {
+    both(|db| async move {
+        db.client().await.batch_execute(PEOPLE).await.unwrap();
+        let (s, table) = (db.session().await, meta(&db, "t").await);
+        common::run(&s, "begin").await.ok();
+        let edits = json!([update("1", &xmin(&db, "t", 1).await, json!({ "n": "5" }))]);
+        let result = s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await;
+        assert!(matches!(result, Err(ApplyFail::Error { .. })));
+        assert_eq!(s.tx(), Tx::Open);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tables_are_edited_over_http() {
+    both(|db| async move {
+        db.client().await.batch_execute(PEOPLE).await.unwrap();
+        let app = App::new().login().await;
+        let c = &db.config;
+        let mut form = json!({
+            "name": "shop", "host": c.host, "port": c.port, "database": c.database, "user": c.user,
+            "password": c.password, "sslMode": "disable", "caCert": null, "readOnly": false, "color": null,
+        });
+        let id = app.post("/api/connections", form.clone()).await.ok().json()["id"].clone();
+        let open = json!({ "connectionId": id, "schema": "public", "table": "t", "filter": null,
+            "sort": { "column": "n", "descending": true } });
+        let out = app.post("/api/tabs/t/table", open.clone()).await.ok().lines().ok();
+        assert_eq!(out.0[0]["type"], "table");
+        assert_eq!((&out.0[0]["editable"], &out.0[0]["reason"]), (&json!(true), &json!(null)));
+        assert_eq!(out.0[0]["meta"]["primaryKey"], json!(["id"]));
+        let row = out.rows()[0].clone();
+        assert_eq!(row[0], "3");
+
+        let edits = |n: &str| {
+            let change = update("3", row[3].as_str().unwrap(), json!({ "n": n }));
+            json!({ "connectionId": id, "schema": "public", "table": "t", "changes": [change] })
+        };
+        let sql = app.post("/api/tabs/t/edits/preview", edits("8")).await.ok().json()["sql"].clone();
+        let mut apply = edits("9");
+        apply["sql"] = sql;
+        let refused = app.post("/api/tabs/t/edits/apply", apply.clone()).await;
+        assert_eq!((refused.status.as_u16(), &refused.json()["error"]["code"]), (409, &json!("sql_changed")));
+        apply["changes"] = edits("8")["changes"].clone();
+        app.post("/api/tabs/t/edits/apply", apply.clone()).await.ok();
+        assert_eq!(values(&db, "select n::text from t where id = 3").await, ["8"]);
+
+        let again = app.post("/api/tabs/t/edits/apply", apply.clone()).await;
+        assert_eq!(again.status, 409);
+        assert_eq!(again.json()["error"]["code"], "row_conflict");
+        assert_eq!(again.json()["index"], 0);
+
+        let mut bad = edits("0");
+        bad["sql"] = app.post("/api/tabs/t/edits/preview", edits("0")).await.json()["sql"].clone();
+        bad["changes"][0]["xmin"] = json!(xmin(&db, "t", 3).await);
+        bad["sql"] = app.post("/api/tabs/t/edits/preview", bad.clone()).await.json()["sql"].clone();
+        let failed = app.post("/api/tabs/t/edits/apply", bad).await;
+        assert_eq!((failed.status.as_u16(), &failed.json()["index"]), (422, &json!(0)));
+        assert_eq!(failed.json()["error"]["pg"]["sqlstate"], "23514");
+
+        // Browsing is not something the user typed, so it stays out of the history.
+        let history = app.get(&format!("/api/history?connectionId={}", id.as_str().unwrap())).await;
+        assert_eq!(history.json(), json!([]));
+
+        form["readOnly"] = json!(true);
+        let id = app.post("/api/connections", form).await.ok().json()["id"].clone();
+        let mut open = open;
+        open["connectionId"] = id;
+        let out = app.post("/api/tabs/u/table", open).await.ok().lines().ok();
+        assert_eq!(out.0[0]["editable"], false);
+        assert_eq!(out.rows()[0].as_array().unwrap().len(), 3);
+    })
+    .await;
+}

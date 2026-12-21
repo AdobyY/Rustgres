@@ -7,7 +7,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// An API failure, sent as `{"error":{"code","message","pg"}}`.
 #[derive(Debug)]
@@ -64,9 +64,14 @@ impl From<StoreError> for ApiError {
     }
 }
 
+impl ApiError {
+    pub fn body(&self) -> Value {
+        json!({ "error": { "code": self.code, "message": self.message, "pg": self.pg } })
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let error = json!({ "code": self.code, "message": self.message, "pg": self.pg });
-        (self.status, Json(json!({ "error": error }))).into_response()
+        (self.status, Json(self.body())).into_response()
     }
 }

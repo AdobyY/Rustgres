@@ -3,6 +3,9 @@ use crate::{
     AppState,
     error::ApiError,
     pg::{
+        catalog::{self, TableMeta},
+        connect::ConnConfig,
+        edit::{self, ApplyFail, Change, Sort},
         event::{Event, Tx},
         session::Session,
     },
@@ -106,6 +109,108 @@ pub async fn run(
     let history =
         Recorder { store: app.store.clone(), connection_id: body.connection_id, running: None };
     Ok(stream(receiver, Some(history)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Table {
+    connection_id: String,
+    schema: String,
+    table: String,
+}
+
+impl Table {
+    /// Reads the table's description afresh, and says why it cannot be edited, if so.
+    async fn meta(&self, app: &AppState) -> Result<(ConnConfig, TableMeta, Option<String>)> {
+        let config = resolve(app, &self.connection_id).await?;
+        let client = app.catalogs.client(&self.connection_id, &config).await?;
+        let meta = catalog::table_meta(&client, &self.schema, &self.table).await?;
+        let reason = edit::not_editable(&meta, config.read_only);
+        Ok((config, meta, reason))
+    }
+}
+
+#[derive(Deserialize)]
+pub struct OpenTable {
+    #[serde(flatten)]
+    table: Table,
+    filter: Option<String>,
+    sort: Option<Sort>,
+}
+
+/// Streams a table's rows, after an event that describes the table.
+pub async fn table(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<OpenTable>,
+) -> Result<Response> {
+    let (config, meta, reason) = body.table.meta(&app).await?;
+    let editable = reason.is_none();
+    let sql = edit::select_sql(&meta, editable, body.filter.as_deref(), body.sort.as_ref())
+        .map_err(ApiError::invalid)?;
+    let session = app.sessions.get_or_open(&id, &config).await?;
+    let (sender, receiver) = mpsc::channel(QUEUE);
+    tokio::spawn(async move {
+        let event = Event::Table { editable, reason, meta: Box::new(meta) };
+        if sender.send(event).await.is_ok() {
+            session.browse(sql, sender).await;
+        }
+    });
+    Ok(stream(receiver, None))
+}
+
+#[derive(Deserialize)]
+pub struct Edits {
+    #[serde(flatten)]
+    table: Table,
+    changes: Vec<Change>,
+    /// The statements the user has seen. Only needed to apply them.
+    #[serde(default)]
+    sql: Vec<String>,
+}
+
+impl Edits {
+    async fn statements(&self, app: &AppState) -> Result<(ConnConfig, Vec<String>)> {
+        let (config, meta, reason) = self.table.meta(app).await?;
+        if let Some(reason) = reason {
+            return Err(ApiError::invalid(reason));
+        }
+        Ok((config, edit::edit_sql(&meta, &self.changes).map_err(ApiError::invalid)?))
+    }
+}
+
+pub async fn preview_edits(
+    State(app): State<AppState>,
+    Json(edits): Json<Edits>,
+) -> Result<Json<Value>> {
+    let (_, sql) = edits.statements(&app).await?;
+    Ok(Json(json!({ "sql": sql })))
+}
+
+pub async fn apply_edits(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Json(edits): Json<Edits>,
+) -> Result<Response> {
+    let (config, sql) = edits.statements(&app).await?;
+    if sql != edits.sql {
+        let message = "The changes no longer match the SQL that was reviewed. Review them again.";
+        return Err(ApiError::new(StatusCode::CONFLICT, "sql_changed", message));
+    }
+    let session = app.sessions.get_or_open(&id, &config).await?;
+    let (index, error) = match session.apply(&sql).await {
+        Ok(()) => return Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(ApplyFail::Error { index, error }) => (index, ApiError::from(*error)),
+        Err(ApplyFail::Conflict { index }) => {
+            let message = "Nothing was applied. This row was changed or deleted after you read it, \
+                           or a rule or trigger skipped it.";
+            (index, ApiError::new(StatusCode::CONFLICT, "row_conflict", message))
+        }
+    };
+    let status = error.status;
+    let mut body = error.body();
+    body["index"] = json!(index);
+    Ok((status, Json(body)).into_response())
 }
 
 /// Opens the tab's session without running anything.

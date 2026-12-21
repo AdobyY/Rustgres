@@ -1,0 +1,154 @@
+//! Reading and changing the rows of one table.
+
+use super::{
+    catalog::{ColumnMeta, TableMeta},
+    ddl::literal,
+    event::PgFail,
+};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+/// A quoted name. Always quoting avoids a list of reserved words.
+fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn target(meta: &TableMeta) -> String {
+    format!("{}.{}", quote(&meta.schema), quote(&meta.name))
+}
+
+/// Why rows cannot be edited, or `None` when they can.
+pub fn not_editable(meta: &TableMeta, read_only: bool) -> Option<String> {
+    if read_only {
+        return Some("This connection is read-only.".into());
+    }
+    if meta.kind != "table" {
+        return Some(format!("Rows of a {} cannot be edited here.", meta.kind));
+    }
+    if meta.primary_key.is_empty() {
+        return Some("This table has no primary key, so its rows cannot be told apart.".into());
+    }
+    None
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Sort {
+    pub column: String,
+    pub descending: bool,
+}
+
+/// The query behind a table tab. When `editable`, a last column holds each row's `xmin`.
+pub fn select_sql(
+    meta: &TableMeta,
+    editable: bool,
+    filter: Option<&str>,
+    sort: Option<&Sort>,
+) -> Result<String, String> {
+    let mut columns: Vec<String> = meta.columns.iter().map(|c| quote(&c.name)).collect();
+    if editable {
+        columns.push("xmin::text".into());
+    }
+    let mut sql = format!("SELECT {} FROM {}", columns.join(", "), target(meta));
+    if let Some(filter) = filter.filter(|text| !text.trim().is_empty()) {
+        // The line break ends a trailing comment.
+        sql.push_str(&format!(" WHERE ({filter}\n)"));
+    }
+    let mut order = Vec::new();
+    if let Some(sort) = sort {
+        let column = find(meta, &sort.column)?;
+        order.push(quote(&column.name) + if sort.descending { " DESC" } else { "" });
+    }
+    let key = meta.primary_key.iter().filter(|name| sort.is_none_or(|s| s.column != **name));
+    order.extend(key.map(|name| quote(name)));
+    if !order.is_empty() {
+        sql.push_str(&format!(" ORDER BY {}", order.join(", ")));
+    }
+    Ok(sql)
+}
+
+/// One staged change. `key` holds the original primary key, in key order.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Change {
+    Update { key: Vec<String>, xmin: String, set: BTreeMap<String, Option<String>> },
+    Insert { values: BTreeMap<String, Option<String>> },
+    Delete { key: Vec<String>, xmin: String },
+}
+
+fn find<'a>(meta: &'a TableMeta, name: &str) -> Result<&'a ColumnMeta, String> {
+    let found = meta.columns.iter().find(|column| column.name == name);
+    found.ok_or_else(|| format!("The table has no column {name}."))
+}
+
+/// Writes one statement for each change.
+pub fn edit_sql(meta: &TableMeta, changes: &[Change]) -> Result<Vec<String>, String> {
+    if changes.is_empty() {
+        return Err("There are no changes.".into());
+    }
+    changes.iter().map(|change| statement(meta, change)).collect()
+}
+
+fn statement(meta: &TableMeta, change: &Change) -> Result<String, String> {
+    let table = target(meta);
+    Ok(match change {
+        Change::Update { key, xmin, set } => {
+            if set.is_empty() {
+                return Err("A changed row has no new values.".into());
+            }
+            let set = assignments(meta, set)?;
+            let set: Vec<String> = set.iter().map(|(name, v)| format!("{name} = {v}")).collect();
+            format!("UPDATE {table} SET {} WHERE {}", set.join(", "), same_row(meta, key, xmin)?)
+        }
+        Change::Insert { values } if values.is_empty() => {
+            format!("INSERT INTO {table} DEFAULT VALUES")
+        }
+        Change::Insert { values } => {
+            let (names, values): (Vec<_>, Vec<_>) = assignments(meta, values)?.into_iter().unzip();
+            format!("INSERT INTO {table} ({}) VALUES ({})", names.join(", "), values.join(", "))
+        }
+        Change::Delete { key, xmin } => {
+            format!("DELETE FROM {table} WHERE {}", same_row(meta, key, xmin)?)
+        }
+    })
+}
+
+/// Quoted names and values, in the table's column order.
+fn assignments(
+    meta: &TableMeta,
+    values: &BTreeMap<String, Option<String>>,
+) -> Result<Vec<(String, String)>, String> {
+    for name in values.keys() {
+        if !find(meta, name)?.writable {
+            return Err(format!("Postgres sets the column {name} itself."));
+        }
+    }
+    let value = |column: &ColumnMeta| {
+        let value = values.get(&column.name)?;
+        Some((quote(&column.name), value.as_deref().map_or("NULL".into(), literal)))
+    };
+    Ok(meta.columns.iter().filter_map(value).collect())
+}
+
+/// Matches the row only while it is unchanged since it was read.
+fn same_row(meta: &TableMeta, key: &[String], xmin: &str) -> Result<String, String> {
+    if key.is_empty() || key.len() != meta.primary_key.len() {
+        return Err("The table's primary key has changed. Reload the table.".into());
+    }
+    let parts = meta.primary_key.iter().zip(key);
+    let parts: Vec<String> =
+        parts.map(|(name, value)| format!("{} = {}", quote(name), literal(value))).collect();
+    Ok(format!("{} AND xmin = {}", parts.join(" AND "), literal(xmin)))
+}
+
+/// Why nothing was applied. `index` is the statement at fault.
+#[derive(Debug)]
+pub enum ApplyFail {
+    /// The row was changed or deleted since it was read.
+    Conflict {
+        index: usize,
+    },
+    Error {
+        index: usize,
+        error: Box<PgFail>,
+    },
+}

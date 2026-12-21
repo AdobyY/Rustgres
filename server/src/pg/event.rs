@@ -1,5 +1,6 @@
 //! What a running script reports to the browser, one JSON value per line.
 
+use super::catalog::TableMeta;
 use serde::Serialize;
 use tokio_postgres::{
     error::{ErrorPosition, SqlState},
@@ -14,6 +15,13 @@ pub const LONG_VALUES: usize = 1024 * 1024;
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Event {
+    /// Comes before the rows of a table tab.
+    Table {
+        editable: bool,
+        /// Why the rows cannot be edited.
+        reason: Option<String>,
+        meta: Box<TableMeta>,
+    },
     Statement {
         index: usize,
         start: usize,
