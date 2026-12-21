@@ -131,7 +131,7 @@
           id="{uid}-{row.key}"
           class={["row", { active: index === active, plain: row.kind === "message" }]}
           role="treeitem"
-          aria-label={row.kind === "object" && catalog.filter ? `${row.label} ${row.note}` : row.label}
+          aria-label={row.note ? `${row.label} ${row.note}` : row.label}
           aria-level={row.depth + 1}
           aria-expanded={row.open}
           aria-selected={index === active}

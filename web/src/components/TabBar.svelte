@@ -17,9 +17,11 @@
 </script>
 
 <div class="bar" data-color={color}>
-  <div role="tablist" aria-label="Open tabs">
+  <!-- A tab list may hold only tabs, so it names them and the close buttons stay outside it. -->
+  <div role="tablist" aria-label="Open tabs" aria-owns={tabs.visible.map((tab) => `tab-${tab.id}`).join(" ")}></div>
+  <div class="tabs">
     {#each tabs.visible as tab (tab.id)}
-      <span class={["tab", { active: tab === tabs.active }]} role="presentation">
+      <span class={["tab", { active: tab === tabs.active }]}>
         <button
           id="tab-{tab.id}"
           role="tab"
@@ -41,7 +43,7 @@
 
 <style>
   .bar { display: flex; align-items: center; min-width: 0; height: 36px; border-bottom: 1px solid var(--border); background: var(--surface); }
-  [role="tablist"] { display: flex; min-width: 0; height: 100%; overflow-x: auto; scrollbar-width: none; }
+  .tabs { display: flex; min-width: 0; height: 100%; overflow-x: auto; scrollbar-width: none; }
   .tab { display: flex; align-items: center; flex: none; border-right: 1px solid var(--border); box-shadow: inset 0 2px transparent; }
   .tab.active { background: var(--bg); box-shadow: inset 0 2px var(--mark, var(--accent)); }
   [role="tab"] { height: 100%; max-width: 220px; padding-right: 4px; overflow: hidden; text-overflow: ellipsis; border: 0; border-radius: 0; color: var(--muted); }

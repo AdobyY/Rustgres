@@ -1,0 +1,34 @@
+# Rustgres with a sample database to try it on. Start it with:
+#   RUSTGRES_PASSWORD=choose-one docker compose up -d --wait
+# and open http://localhost:8432. For your own databases only, delete the
+# "sample" service, DATABASE_URL and depends_on.
+services:
+  rustgres:
+    build: .
+    image: rustgres
+    ports: ["127.0.0.1:8432:8432"]
+    environment:
+      RUSTGRES_PASSWORD: ${RUSTGRES_PASSWORD:?set a password}
+      DATABASE_URL: postgres://postgres:sample@sample/postgres?sslmode=disable
+    volumes: ["rustgres:/data"]
+    # Lets Rustgres reach databases on this computer as host.docker.internal.
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      sample: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Reachable only from Rustgres, so its password does not need to be secret.
+  sample:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_PASSWORD: sample
+    volumes: ["sample:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      retries: 60
+    restart: unless-stopped
+
+volumes:
+  rustgres:
+  sample:

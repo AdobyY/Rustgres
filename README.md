@@ -1,0 +1,154 @@
+# Rustgres
+
+A small, fast Postgres IDE in a Docker image. Start the container, open a
+browser, and work on your databases.
+
+- Browse schemas, and see columns, indexes, constraints and DDL.
+- Write SQL with completion, run one statement or a whole script, and cancel it.
+- Scroll through a million rows. Rows stay in Postgres until you look at them.
+- Edit rows, and see the exact SQL before anything is written.
+- Export CSV and JSON, read query plans, and search your history.
+- Do all of it from the keyboard: `Ctrl+K` lists every command.
+
+## Quick start
+
+With a sample database to try it on:
+
+```sh
+git clone <this repository> rustgres && cd rustgres
+echo "RUSTGRES_PASSWORD=choose-one" > .env
+docker compose up -d --wait
+```
+
+Open <http://localhost:8432> and enter the password you chose. The first start
+builds the image, which takes a few minutes. No image is published yet.
+
+`docker compose down` stops it and keeps your data. Adding `-v` also deletes the
+data, including the sample database.
+
+## Without Compose
+
+```sh
+docker build -t rustgres .
+docker run -d --name rustgres \
+  -p 127.0.0.1:8432:8432 \
+  -v rustgres:/data \
+  --add-host host.docker.internal:host-gateway \
+  -e RUSTGRES_PASSWORD=choose-one \
+  rustgres
+```
+
+## Connecting to your databases
+
+Paste a `postgres://` address into the connection form, or fill in the fields.
+
+**A database on the same computer:** use the host `host.docker.internal`. Inside
+a container, `localhost` means the container itself. On Linux that name needs
+the `--add-host` line above (`extra_hosts` in Compose), and Postgres must accept
+connections from Docker's network: check `listen_addresses` and `pg_hba.conf`.
+
+**A database in another container:** put both containers on one Docker network
+and use the other container's name as the host.
+
+Rustgres supports Postgres 15 to 19. Each tab keeps its own connection, so
+poolers in transaction mode, such as PgBouncer with `pool_mode = transaction`,
+do not work.
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RUSTGRES_PASSWORD` | none, required | The password to log in with |
+| `RUSTGRES_PASSWORD_FILE` | | A file that holds the password, instead of the variable above |
+| `DATABASE_URL` | | A connection that is always in the list |
+| `RUSTGRES_KEY` | generated in `/data` | 64 hexadecimal characters that encrypt saved database passwords. Create one with `openssl rand -hex 32` |
+| `RUSTGRES_SECURE_COOKIE` | `false` | Set to `true` behind HTTPS |
+| `RUSTGRES_PORT` | `8432` | The port inside the container |
+| `RUSTGRES_DATA_DIR` | `/data` | Where data is stored |
+
+## Your data
+
+Connections, open tabs, history and settings are in the `/data` volume. To back
+it up, stop Rustgres first so that the copy is complete:
+
+```sh
+docker stop rustgres
+docker run --rm -v rustgres:/data -v "$PWD":/backup alpine tar czf /backup/rustgres.tar.gz -C /data .
+docker start rustgres
+```
+
+With Compose, the volume is named `rustgres_rustgres`, and the commands to stop
+and start are `docker compose stop` and `docker compose start`.
+
+If you mount a folder instead of a volume, user 10001 must be able to write to
+it: `sudo chown 10001:10001 <folder>`.
+
+## Security: please read
+
+- **Keep it on your own computer, or behind HTTPS.** The commands above accept
+  connections from this computer only. Rustgres itself does not speak HTTPS. To
+  reach it from elsewhere, put an HTTPS proxy in front of it and set
+  `RUSTGRES_SECURE_COOKIE=true`.
+- **The generated key is stored beside what it protects.** Saved database
+  passwords are encrypted, but anyone who copies the whole volume can decrypt
+  them, unless you supply `RUSTGRES_KEY` from somewhere else. If you lose the
+  key, you have to enter the passwords again.
+- **History is not encrypted.** The last 1,000 statements of each connection are
+  stored as you wrote them, including any secrets in them. Open tabs are too.
+  "Clear history" in `Ctrl+K` deletes a connection's history.
+- **The read-only switch prevents accidents, not attacks.** SQL can turn it off.
+  Connect as a database role that may only read if it matters.
+
+Rustgres has one user. It sends no telemetry, and its page loads nothing from
+other sites.
+
+## Good to know
+
+- **An open result keeps a transaction open** on the Postgres server, so that
+  you can scroll it. This holds a snapshot, which delays vacuum, and may use
+  temporary disk space. It ends when you run something else in that tab, or
+  after 5 minutes without scrolling.
+- **"Go to end" and exports run the whole query.** Until then, Postgres does
+  only the work for the rows you have seen, and calls functions only for them.
+- **Closing the browser ends its sessions** after 10 minutes, and rolls back
+  open transactions. The text of your tabs is kept.
+- **Editing needs a primary key**, and is off while a tab has a transaction that
+  you opened.
+- **"Explain analyze" runs the statement** and rolls it back. Some effects, such
+  as used sequence numbers, are not undone.
+- Statements that return rows but are not queries, such as `INSERT … RETURNING`,
+  show their first 10,000 rows.
+
+## Size and speed
+
+Measured with `node scripts/budgets.mjs` on 2026-12-21, on an amd64 PC with
+Docker Desktop. CI fails when a limit is exceeded.
+
+| | Measured | Limit |
+|---|---|---|
+| Image, compressed | 3.4 MB | 20 MB |
+| Start until ready | 0.6 s | 1 s |
+| First page load, compressed | 164 KB | 250 KB |
+| Memory when idle | 3 MB | 30 MB |
+| Memory while reading 1,000,000 rows | 6 MB | 60 MB |
+
+## Development
+
+You need Docker and Node 26. Cargo runs in a container.
+
+```sh
+docker compose -f compose.test.yaml up -d --wait pg15 pg19
+docker compose -f compose.test.yaml run --rm cargo test
+
+cd web
+npm ci
+npm run check && npm test
+npm run build && npx playwright install chromium
+docker compose -f ../compose.test.yaml run --rm cargo build
+docker compose -f ../compose.test.yaml up -d --force-recreate app
+npm run e2e
+
+cd .. && node scripts/budgets.mjs
+```
+
+`server/` is the Rust server, and `web/` is the Svelte interface that it embeds.

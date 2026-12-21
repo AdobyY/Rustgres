@@ -1,6 +1,8 @@
 // Measures the image against its budgets and fails when one is exceeded.
+// Needs Playwright: cd web && npm ci && npx playwright install chromium
 // Usage: node scripts/budgets.mjs [--no-build]
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +11,7 @@ import { gzipSync } from "node:zlib";
 const LIMITS = {
   "Image size, compressed": [20, "MB"],
   Startup: [1000, "ms"],
+  "First page load, compressed": [250, "KB"],
   "Idle memory": [30, "MB"],
   "Memory while reading 1,000,000 rows": [60, "MB"],
 };
@@ -66,6 +69,28 @@ function peakMemory() {
   return (status.match(/VmHWM:\s+(\d+) kB/)[1] * 1024) / 1e6;
 }
 
+/** Everything the browser receives until the editor accepts input, in KB. */
+async function pageLoad(url) {
+  const { chromium } = createRequire(new URL("../web/package.json", import.meta.url))("@playwright/test");
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    const network = await page.context().newCDPSession(page);
+    let bytes = 0;
+    network.on("Network.loadingFinished", (event) => (bytes += event.encodedDataLength));
+    await network.send("Network.enable");
+    await page.goto(url);
+    await page.getByLabel("Password").fill(PASSWORD);
+    await page.keyboard.press("Enter");
+    const editor = page.getByRole("textbox", { name: "SQL" });
+    await editor.fill("select 1");
+    await page.waitForLoadState("networkidle");
+    return bytes / 1e3;
+  } finally {
+    await browser.close();
+  }
+}
+
 const results = {};
 cleanUp();
 try {
@@ -111,6 +136,7 @@ try {
       await sleep(500);
     }
   }
+  results["First page load, compressed"] = await pageLoad(url);
   await sleep(30_000);
   results["Idle memory"] = memory();
 
