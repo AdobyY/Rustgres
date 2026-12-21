@@ -1,0 +1,168 @@
+import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures";
+
+const item = (page: Page, name: string | RegExp) =>
+  page.getByRole("treeitem", { name, exact: typeof name === "string" });
+const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
+const refresh = (page: Page) => page.getByRole("button", { name: "Refresh schema" }).click();
+
+test("the tree expands lazily, also with the keyboard", async ({ workspace: page, backend }) => {
+  await backend.sql(`create schema sales; create table sales.invoices(id int); create view sales.recent as select 1 a;
+    create table public.orders(id int)`);
+  const requests: string[] = [];
+  page.on("request", (r) => r.url().includes("objects?") && requests.push(new URL(r.url()).search));
+  await refresh(page);
+  await expect(item(page, "orders")).toBeVisible();
+  await expect(item(page, "sales")).toHaveAttribute("aria-expanded", "false");
+  expect(requests.filter((r) => r.includes("sales"))).toEqual([]);
+
+  await page.getByRole("tree").focus();
+  await page.keyboard.press("End");
+  await page.keyboard.press("ArrowRight");
+  await expect(item(page, "invoices")).toBeVisible();
+  expect(requests.filter((r) => r.includes("sales"))).toHaveLength(1);
+  await expect(item(page, "recent")).toHaveCount(0);
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  const active = await page.getByRole("tree").getAttribute("aria-activedescendant");
+  await expect(page.locator(`[id="${active}"]`)).toContainText("invoices");
+  // Left goes to the parent, then closes it.
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  await expect(item(page, "invoices")).toHaveCount(0);
+});
+
+test("the filter finds objects in schemas that are closed", async ({ workspace: page, backend }) => {
+  await backend.sql("create schema sales; create table sales.invoices(id int); create table other(id int)");
+  await refresh(page);
+  await expect(item(page, "other")).toBeVisible();
+  await page.getByRole("searchbox", { name: "Filter" }).fill("voic");
+  await expect(item(page, /invoices/)).toContainText("sales");
+  await expect(item(page, "other")).toHaveCount(0);
+  await page.getByRole("searchbox", { name: "Filter" }).fill("nothing like it");
+  await expect(page.getByText("No matches")).toBeVisible();
+  await page.getByRole("searchbox", { name: "Filter" }).press("Escape");
+  await expect(item(page, "other")).toBeVisible();
+});
+
+test("system schemas are shown on request", async ({ workspace: page }) => {
+  await expect(item(page, "public")).toBeVisible();
+  await expect(item(page, "pg_catalog")).toHaveCount(0);
+  await page.getByRole("checkbox", { name: "System schemas" }).check();
+  await expect(item(page, "pg_catalog")).toBeVisible();
+});
+
+test("the tree follows changes made in the editor", async ({ workspace: page }) => {
+  await expect(item(page, "public")).toBeVisible();
+  await editor(page).fill("create table fresh(id int)");
+  await page.keyboard.press("Control+Enter");
+  await page.getByRole("tab", { name: /Messages/ }).click();
+  await expect(page.getByText(/^CREATE TABLE · \d+ ms$/)).toBeVisible();
+  await expect(item(page, "fresh")).toBeVisible();
+  // Changes in an open transaction appear when it is committed.
+  await editor(page).fill("begin; create table later(id int)");
+  await page.keyboard.press("Control+Shift+Enter");
+  await page.getByRole("button", { name: "Commit" }).click();
+  await expect(item(page, "later")).toBeVisible();
+});
+
+test("details describe a table", async ({ workspace: page, backend }) => {
+  await backend.sql(`create table customers(id int primary key);
+    create function touch() returns trigger language plpgsql as 'begin return new; end';
+    create table orders(id int primary key, customer int references customers, code text not null default 'x' check (code <> ''));
+    create index by_code on orders(code);
+    create trigger touched before update on orders for each row execute function touch();
+    comment on table orders is 'All orders'`);
+  await refresh(page);
+  await item(page, "orders").click();
+  const details = page.getByRole("region", { name: "Details" });
+  await expect(details.getByRole("heading", { name: "orders" })).toBeVisible();
+  await expect(details).toContainText("All orders");
+  await expect(details.getByRole("row", { name: /code text/ })).toContainText("'x'::text");
+  for (const text of ["by_code", "FOREIGN KEY (customer) REFERENCES public.customers(id)", "orders_code_check", "touched"]) {
+    await expect(details).toContainText(text);
+  }
+  await expect(details.locator("pre")).toContainText("CREATE TABLE public.orders (");
+  // Opening it again returns to the same tab.
+  await page.getByRole("tab", { name: "query1" }).click();
+  await item(page, "orders").click();
+  await expect(page.getByRole("tab", { name: "orders" })).toHaveCount(1);
+  await expect(page.getByRole("tab", { name: "orders" })).toHaveAttribute("aria-selected", "true");
+});
+
+test("completion knows tables and columns", async ({ workspace: page, backend }) => {
+  await backend.sql(`create table orders(id int, total numeric); create schema sales; create table sales.invoices(due date)`);
+  await refresh(page);
+  await expect(item(page, "orders")).toBeVisible();
+  const options = page.getByRole("listbox").getByRole("option");
+  await editor(page).fill("select * from ");
+  await page.keyboard.type("ord");
+  await expect(options.filter({ hasText: /^orders/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await editor(page).fill("select  from orders o");
+  await page.keyboard.press("Home");
+  for (let i = 0; i < 7; i++) await page.keyboard.press("ArrowRight");
+  await page.keyboard.type("o.");
+  await expect(options.filter({ hasText: /^total/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await editor(page).fill("select  from orders");
+  await page.keyboard.press("Home");
+  for (let i = 0; i < 7; i++) await page.keyboard.press("ArrowRight");
+  await page.keyboard.type("tot");
+  await expect(options.filter({ hasText: /^total/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await editor(page).fill("select * from ");
+  await page.keyboard.type("sales.");
+  await page.keyboard.type("inv");
+  await expect(options.filter({ hasText: /^invoices/ })).toBeVisible();
+});
+
+test("the tree leaves room for the editor on narrow screens", async ({ workspace: page }) => {
+  const tree = page.getByRole("tree");
+  await expect(tree).toBeVisible();
+  await page.setViewportSize({ width: 1000, height: 700 });
+  await expect(tree).toBeHidden();
+  await page.getByRole("button", { name: "Schema tree" }).click();
+  await expect(tree).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 700 });
+  await expect(tree).toBeVisible();
+  await page.getByRole("button", { name: "Schema tree" }).click();
+  await expect(tree).toBeHidden();
+  await page.waitForTimeout(700);
+  await page.reload();
+  await expect(editor(page)).toBeVisible();
+  await expect(tree).toBeHidden();
+});
+
+test("ten thousand tables open quickly", async ({ workspace: page, backend }) => {
+  test.setTimeout(90_000);
+  await backend.sql("create schema big");
+  await backend.sql(`do $$ begin for i in 1..10000 loop execute format('create table big.t_%s()', i);
+    if i % 500 = 0 then commit; end if; end loop; end $$`);
+  await refresh(page);
+  await expect(item(page, "big")).toBeVisible();
+  const took = await page.evaluate(async () => {
+    const big = [...document.querySelectorAll<HTMLElement>("[role=treeitem]")].find((e) => e.textContent!.trim() === "big")!;
+    const began = performance.now();
+    big.click();
+    while (!document.querySelector("[role=tree]")!.textContent!.includes("t_10000")) {
+      await new Promise(requestAnimationFrame);
+    }
+    return performance.now() - began;
+  });
+  expect(took).toBeLessThan(1000);
+  expect(await page.getByRole("treeitem").count()).toBeLessThan(100);
+});
+
+test("the editor keeps its undo history while a table is shown", async ({ workspace: page, backend }) => {
+  await backend.sql("create table orders(id int)");
+  await refresh(page);
+  await editor(page).fill("select 1");
+  await page.waitForTimeout(600);
+  await page.keyboard.type(" + 1");
+  await item(page, "orders").click();
+  await page.getByRole("tab", { name: "query1" }).click();
+  await expect(editor(page)).toHaveText("select 1 + 1");
+  await editor(page).press("Control+z");
+  await expect(editor(page)).toHaveText("select 1");
+});

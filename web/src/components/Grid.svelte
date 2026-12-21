@@ -110,6 +110,7 @@
   });
 
   async function goToEnd(column = cursor.column) {
+    await result.settled;
     if (result.total === undefined) await result.count(tab);
     move(total - 1, column, false);
     box.focus();

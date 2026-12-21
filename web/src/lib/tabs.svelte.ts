@@ -3,6 +3,7 @@ import {
   type Cell, type Column, type End, type PgFail, type Tx,
 } from "./api";
 import { app, ask, report } from "./app.svelte";
+import { catalog, type CatalogObject } from "./catalog.svelte";
 import { PAGE, PageCache } from "./grid/pages";
 
 const SAVE_DELAY = 500;
@@ -32,6 +33,9 @@ export class Result {
   /** Set by the grid that shows this result. */
   goToEnd = $state.raw<() => Promise<void>>();
   readonly pages: PageCache;
+  /** Called when the run has sent all it will send of this result. */
+  settle = () => {};
+  readonly settled = new Promise<void>((resolve) => (this.settle = resolve));
 
   constructor(
     readonly sql: string,
@@ -72,6 +76,7 @@ export class Result {
     if (end === "all") this.total = total;
     if (end === "more") this.pages.put(0, rows);
     this.end = end;
+    this.settle();
   }
 
   private async load(tab: Tab, offset: number): Promise<Cell[][]> {
@@ -131,18 +136,23 @@ export class Tab {
   /** UTF-16 offset of the error in the editor. */
   errorAt = $state<number | null>(null);
   ms = $state<number>();
+  /** Set when the tab shows an object from the schema tree instead of an editor. */
+  readonly object?: CatalogObject;
+  /** Whether a statement changed the schema in a way others cannot see before COMMIT. */
+  private schemaChanged = false;
 
   private timer: ReturnType<typeof setTimeout> | undefined;
   private saving: Promise<void> | null = null;
   private dirty = false;
 
-  constructor(saved: { id: string; connectionId: string; title: string; sql: string; revision: number; tx?: Tx }) {
+  constructor(saved: { id: string; connectionId: string; title: string; sql: string; revision: number; tx?: Tx; object?: CatalogObject }) {
     this.id = saved.id;
     this.connectionId = saved.connectionId;
     this.title = saved.title;
     this.sql = saved.sql;
     this.revision = saved.revision;
     this.tx = saved.tx ?? "auto";
+    this.object = saved.object;
   }
 
   edit(sql: string) {
@@ -171,7 +181,7 @@ export class Tab {
 
   private async send(keepalive: boolean) {
     const { connectionId, title, sql, revision } = this;
-    const position = tabs.list.indexOf(this);
+    const position = tabs.list.filter((tab) => !tab.object).indexOf(this);
     try {
       const body = { connectionId, title, sql, position, revision };
       // Browsers limit what may be sent while a page closes.
@@ -234,6 +244,7 @@ export class Tab {
         switch (event.type) {
           case "statement":
             sql = event.sql;
+            this.schemaChanged ||= event.ddl;
             result = undefined;
             rows = [];
             break;
@@ -249,7 +260,7 @@ export class Tab {
           case "done": {
             elapsed += event.ms;
             result?.finish(rows, event.end, event.rows, event.ms, event.open);
-            this.messages.push({ kind: "info", text: summary(sql, event.rows, event.ms, event.end) });
+            this.messages.push({ kind: "info", text: summary(sql, event.rows, event.ms, event.end, !!result) });
             break;
           }
           case "notice":
@@ -272,6 +283,11 @@ export class Tab {
       fail((e instanceof ApiFail && e.pg) || unknown);
     } finally {
       this.running = false;
+      for (const result of this.results) result.settle();
+      if (this.schemaChanged && this.tx === "auto") {
+        this.schemaChanged = false;
+        if (this.connectionId === app.connectionId) void catalog.refresh();
+      }
     }
   }
 
@@ -290,8 +306,16 @@ export class Tab {
   }
 }
 
-function summary(sql: string, rows: number, ms: number, end: End): string {
-  const command = sql.replace(/^(\s|--.*\n|\/\*[^]*?\*\/|\()+/, "").match(/^\w+/)?.[0].toUpperCase() ?? "Done";
+/** Commands that count rows without returning any. */
+const COUNTED = /^(insert|update|delete|merge|with|select|move|refresh)\b/i;
+
+function summary(sql: string, rows: number, ms: number, end: End, hasResult: boolean): string {
+  const text = sql.replace(/^(\s|--.*\n|\/\*[^]*?\*\/|\()+/, "");
+  if (!hasResult && !COUNTED.test(text)) {
+    const [command] = text.match(/^(create|alter|drop|comment|set|reset)\s+\w+|^\w+/i) ?? ["Done"];
+    return `${command.replace(/\s+/g, " ").toUpperCase()} · ${ms} ms`;
+  }
+  const command = text.match(/^\w+/)?.[0].toUpperCase() ?? "Done";
   const count = `${rows.toLocaleString("en")}${end === "more" || end === "firstPage" ? "+" : ""}`;
   return `${command}: ${count} ${rows === 1 && end === "all" ? "row" : "rows"} · ${ms} ms`;
 }
@@ -340,8 +364,18 @@ class Tabs {
     this.list.push(tab);
     const added = this.list.at(-1)!;
     this.select(added);
-    added.edit(added.sql);
+    if (!added.object) added.edit(added.sql);
     return added;
+  }
+
+  /** Shows an object from the schema tree, in its own tab. */
+  openObject(object: CatalogObject) {
+    const same = (tab: Tab) => tab.object?.oid === object.oid && tab.object.kind === object.kind;
+    const open = this.visible.find(same);
+    if (open) return this.select(open);
+    this.add(
+      new Tab({ id: crypto.randomUUID(), connectionId: app.connectionId!, title: object.name, sql: "", revision: 0, object }),
+    );
   }
 
   open(sql = "", title = this.freeTitle()) {

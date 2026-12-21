@@ -78,6 +78,13 @@ test("the keyboard moves and selects", async ({ workspace: page }) => {
   await expect(page.locator(`[id="${id}"]`)).toHaveText("x200");
 });
 
+test("the end of a result that is still arriving is its real end", async ({ workspace: page }) => {
+  await run(page, "select g, case when g = 150 then pg_sleep(0.5)::text end as slow, 'x' || g as c from generate_series(1, 200) g");
+  await cell(page, "1").click();
+  await page.keyboard.press("Control+End");
+  await expect(active(page)).toHaveText("x200");
+});
+
 test("cells and ranges are copied", async ({ workspace: page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   const copied = () => page.evaluate(async () => (await navigator.clipboard.readText()).replaceAll("\r\n", "\n"));

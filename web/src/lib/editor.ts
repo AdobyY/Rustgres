@@ -1,6 +1,6 @@
-import { autocompletion, closeBrackets, closeCompletion, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
+import { autocompletion, closeBrackets, closeCompletion, closeBracketsKeymap, completionKeymap, type CompletionSource } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { PostgreSQL, sql } from "@codemirror/lang-sql";
+import { PostgreSQL, sql, type SQLNamespace } from "@codemirror/lang-sql";
 import { bracketMatching, HighlightStyle, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
 import { Compartment, EditorState, StateEffect, StateField, type Extension } from "@codemirror/state";
@@ -65,12 +65,31 @@ const theme = EditorView.theme({
 });
 
 export const language = new Compartment();
-export const plainSql: Extension = sql({ dialect: PostgreSQL });
+
+/** SQL with completion for a schema. `columns` finds the columns of the tables a text mentions. */
+export function sqlWith(
+  schema: SQLNamespace,
+  columns: (text: string) => { column: string; table: string }[],
+): Extension {
+  const mentioned: CompletionSource = (context) => {
+    const word = context.matchBefore(/[\p{L}\p{N}_$]+/u);
+    if (!word || context.state.sliceDoc(word.from - 1, word.from) === ".") return null;
+    const options = columns(context.state.doc.toString()).map(({ column, table }) => ({
+      label: /^[a-z_][a-z0-9_$]*$/.test(column) ? column : `"${column.replaceAll('"', '""')}"`,
+      detail: table,
+      boost: 1,
+    }));
+    return { from: word.from, options, validFor: /^[\p{L}\p{N}_$]*$/u };
+  };
+  return [
+    sql({ dialect: PostgreSQL, schema, defaultSchema: "public" }),
+    PostgreSQL.language.data.of({ autocomplete: mentioned }),
+  ];
+}
 
 export function editorState(
   doc: string,
   actions: { run: () => void; runAll: () => void; cancel: () => boolean; changed: (text: string) => void },
-  sqlLanguage: Extension = plainSql,
 ) {
   const act = (action: () => void) => (view: EditorView) => {
     closeCompletion(view);
@@ -101,7 +120,7 @@ export function editorState(
         indentWithTab,
       ]),
       syntaxHighlighting(highlighting),
-      language.of(sqlLanguage),
+      language.of([]),
       errorField,
       theme,
       EditorView.contentAttributes.of({ "aria-label": "SQL" }),

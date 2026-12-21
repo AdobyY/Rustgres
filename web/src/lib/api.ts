@@ -20,7 +20,7 @@ export interface Column {
 }
 
 export type StreamEvent =
-  | { type: "statement"; index: number; start: number; end: number; sql: string }
+  | { type: "statement"; index: number; start: number; end: number; sql: string; ddl: boolean }
   | { type: "columns"; index: number; resultId?: number; columns: Column[] }
   | { type: "done"; index: number; rows: number; ms: number; end: End; open: boolean }
   | { type: "notice"; severity: string; message: string }

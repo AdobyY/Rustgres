@@ -10,6 +10,11 @@
     chevron: "M6 4l4 4-4 4",
     panel: "M2 3h12v10H2zM6 3v10",
     refresh: "M13 8a5 5 0 11-1.5-3.5L13 6M13 3v3h-3",
+    table: "M2 3h12v10H2zM2 6.5h12M2 10h12M6.5 6.5V13",
+    view: "M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8zM8 6.2a1.8 1.8 0 100 3.6 1.8 1.8 0 000-3.6z",
+    function: "M10.5 3c-2 0-2.3 1-2.6 3L7 11c-.3 1.600-.8 2-2.500 2M5.500 7h5",
+    sequence: "M3 4h1v4M3 8h2M8 5h6M8 11h6M3 11h2v2H3",
+    type: "M3 4V3h10v1M8 3v10M6 13h4",
     info: "M8 2a6 6 0 100 12A6 6 0 008 2zM8 7.5V11M8 5v.5",
   };
   let { name }: { name: keyof typeof paths } = $props();

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { app, currentConnection, nextTheme, selectConnection } from "../lib/app.svelte";
+  import { toggleTree, treeShown } from "../lib/layout.svelte";
   import Icon from "./Icon.svelte";
 
   const connection = $derived(currentConnection());
@@ -7,6 +8,11 @@
 </script>
 
 <header>
+  {#if !app.form}
+    <button class="icon" aria-label="Schema tree" title="Schema tree" aria-pressed={treeShown()} onclick={toggleTree}>
+      <Icon name="panel" />
+    </button>
+  {/if}
   <strong>Rustgres</strong>
   <span class="connection" data-color={connection?.color}>
     {#if connection?.color}<span class="mark"></span>{/if}
@@ -35,8 +41,8 @@
 </header>
 
 <style>
-  header { display: flex; align-items: center; gap: 4px; height: 44px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--border); }
-  strong { margin-right: 12px; }
+  header { display: flex; align-items: center; gap: 4px; height: 44px; padding: 0 8px; border-bottom: 1px solid var(--border); }
+  strong { margin: 0 12px 0 4px; }
   .connection { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
   .mark { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--mark); }
   select { width: auto; max-width: 320px; }
