@@ -21,6 +21,7 @@
   const uid = $props.id();
   let dialog: HTMLDialogElement;
   let list: HTMLUListElement;
+  let chosen = false;
   let q = $state("");
   let active = $state(0);
   let loaded = $state.raw<Item[] | null>(null);
@@ -97,6 +98,8 @@
 
   function choose(item: Item | undefined) {
     if (!item || item.disabled) return;
+    // The close event comes later, when the command may have opened another list.
+    chosen = true;
     // Close first, so that the focus is back before the command moves it.
     app.palette = null;
     dialog.close();
@@ -117,7 +120,7 @@
 <dialog
   bind:this={dialog}
   aria-label={labels[mode]}
-  onclose={() => (app.palette = null)}
+  onclose={() => chosen || (app.palette = null)}
   onclick={(event) => event.target === dialog && dialog.close()}
 >
   <input

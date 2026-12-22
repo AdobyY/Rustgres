@@ -124,3 +124,13 @@ test("pane sizes are kept", async ({ workspace: page }) => {
   await expect(divider).toHaveAttribute("aria-valuenow", width!);
   expect(Number(width)).toBe(360);
 });
+
+test("commands that open another list keep it open", async ({ workspace: page }) => {
+  for (const [name, list] of [["Open table", "Search tables"], ["History", "Search history"]] as const) {
+    await command(page, name);
+    await page.waitForTimeout(300);
+    await expect(page.getByRole("combobox", { name: list })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("combobox", { name: list })).toHaveCount(0);
+  }
+});
