@@ -41,6 +41,10 @@ async fn fonts_and_icons_are_served_with_their_types() {
         ("/icon-512.png", "image/png"),
         ("/licenses.txt", "text/plain; charset=utf-8"),
     ] {
-        assert_eq!(app.get(path).await.ok().header("content-type").as_deref(), Some(kind), "{path}");
+        assert_eq!(
+            app.get(path).await.ok().header("content-type").as_deref(),
+            Some(kind),
+            "{path}"
+        );
     }
 }
