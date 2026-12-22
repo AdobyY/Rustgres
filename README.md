@@ -1,21 +1,51 @@
 # Rustgres
 
-A small, fast Postgres IDE in a Docker image. Start the container, open a
+**A small, fast Postgres IDE in a Docker image.** Start the container, open a
 browser, and work on your databases.
 
-- Browse schemas, and see columns, indexes, constraints and DDL.
-- Write SQL with completion, run one statement or a whole script, and cancel it.
-- Scroll through a million rows. Rows stay in Postgres until you look at them.
-- Edit rows, and see the exact SQL before anything is written.
-- Export CSV and JSON, read query plans, and search your history.
-- Do all of it from the keyboard: `Ctrl+K` lists every command.
+[![CI](https://github.com/ricardojvsoares/Rustgres/actions/workflows/ci.yml/badge.svg)](https://github.com/ricardojvsoares/Rustgres/actions/workflows/ci.yml)
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/query-light.png">
+  <img alt="Rustgres: the schema tree on the left, a query with its result on the right" src="docs/images/query-dark.png">
+</picture>
+
+| 3.4 MB | 0.6 s | 164 KB | 6 MB |
+|:---:|:---:|:---:|:---:|
+| compressed image | from start to ready | first page load | memory while reading 1,000,000 rows |
+
+[How these are measured](#size-and-speed). CI fails if they grow past their limits.
+
+## Why
+
+I wanted a Postgres tool that opens at once and stays out of the way. DBeaver
+and pgAdmin felt heavy and slow to me. Rustgres does less, and does it quickly.
+
+- **Large results stay in Postgres until you look at them.** Scroll through a
+  million rows, or jump to the last one.
+- **You see the SQL before it runs.** Edit rows in the grid, review the exact
+  statements, then apply them in one transaction.
+- **Everything works from the keyboard.** `Ctrl+K` lists every command.
+- **SQL with completion.** Run one statement or a whole script, cancel it, read
+  its plan, and search your history.
+- **Schemas at a glance:** columns, indexes, constraints and DDL.
+- **CSV and JSON export** of whole results.
+- **Private.** No telemetry, and nothing is loaded from other sites.
+
+![A query over a million rows, a jump to the last one, then a table opened and edited from the keyboard](docs/images/demo.gif)
+
+### Edit rows, then review the SQL
+
+![Three staged changes: a new row in green, an edited price in amber, a deleted row in red](docs/images/edit.png)
+
+![The DELETE, UPDATE and INSERT statements for these changes, with an Apply button](docs/images/review.png)
 
 ## Quick start
 
 With a sample database to try it on:
 
 ```sh
-git clone <this repository> rustgres && cd rustgres
+git clone https://github.com/ricardojvsoares/Rustgres.git rustgres && cd rustgres
 echo "RUSTGRES_PASSWORD=choose-one" > .env
 docker compose up -d --wait
 ```
@@ -166,3 +196,7 @@ cd .. && node scripts/budgets.mjs
 ```
 
 `server/` is the Rust server, and `web/` is the Svelte interface that it embeds.
+
+## Licence
+
+[MIT](LICENSE)
