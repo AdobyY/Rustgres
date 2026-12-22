@@ -127,9 +127,14 @@ test("a closed result keeps its rows and can be run again", async ({ workspace: 
   await expect(cell(page, "row 1")).toBeVisible();
   await page.getByRole("button", { name: "Run again" }).click();
   await expect(page.getByRole("button", { name: "Run again" })).toHaveCount(0);
-  await grid(page).hover();
-  await page.mouse.wheel(0, 14_000);
-  await expect(cell(page, "row 502")).toBeVisible();
+  // The new result replaces the grid, so scrolling too early moves only the old one.
+  await expect(async () => {
+    await grid(page).hover();
+    await page.mouse.wheel(0, -14_000);
+    await expect(cell(page, "row 1")).toBeVisible({ timeout: 1000 });
+    await page.mouse.wheel(0, 14_000);
+    await expect(cell(page, "row 502")).toBeVisible({ timeout: 1000 });
+  }).toPass({ timeout: 10_000 });
 });
 
 test("wide results draw only visible columns, which can be resized", async ({ workspace: page }) => {
