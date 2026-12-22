@@ -1,4 +1,7 @@
-use super::event::{Event, FailKind, PgFail};
+use super::{
+    edit::quote,
+    event::{Event, FailKind, PgFail},
+};
 use crate::store::SslMode;
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
@@ -30,6 +33,8 @@ pub struct ConnConfig {
     pub ssl_mode: SslMode,
     pub ca_cert: Option<String>,
     pub read_only: bool,
+    /// Searched first for names without a schema.
+    pub default_schema: Option<String>,
 }
 
 /// An open connection. `lost` holds the reason once Postgres has ended it.
@@ -75,6 +80,7 @@ impl ConnConfig {
             ssl_mode,
             ca_cert: None,
             read_only: false,
+            default_schema: None,
         })
     }
 
@@ -96,9 +102,19 @@ impl ConnConfig {
         if let Some(password) = &self.password {
             config.password(password);
         }
+        // Startup options survive RESET ALL, unlike SET.
+        let mut options = Vec::new();
         if self.read_only {
-            // A startup option survives RESET ALL, unlike SET.
-            config.options("-c default_transaction_read_only=on");
+            options.push("-c default_transaction_read_only=on".to_owned());
+        }
+        if let Some(schema) = &self.default_schema {
+            let path = format!("{},public", quote(schema));
+            // Postgres splits the options at spaces that have no backslash before them.
+            let path = path.replace('\\', "\\\\").replace(' ', "\\ ");
+            options.push(format!("-c search_path={path}"));
+        }
+        if !options.is_empty() {
+            config.options(options.join(" "));
         }
         let tls = MakeRustlsConnect::new(self.tls_config()?);
         // connect_timeout covers only the TCP connection, so also limit login.

@@ -42,7 +42,9 @@ impl From<PgFail> for ApiError {
         let code = match fail.kind {
             FailKind::Rejected => "rejected",
             FailKind::Expired => "expired",
-            FailKind::Sql | FailKind::Connection | FailKind::Refused => "postgres",
+            FailKind::Sql | FailKind::Cancelled | FailKind::Connection | FailKind::Refused => {
+                "postgres"
+            }
         };
         ApiError {
             status: StatusCode::UNPROCESSABLE_ENTITY,

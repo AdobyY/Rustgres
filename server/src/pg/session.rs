@@ -7,10 +7,11 @@ use super::{
     edit::ApplyFail,
     event::{Cell, ColumnInfo, End, Event, FailKind, LONG_VALUES, PgFail, Tx, char_position},
     export::{Encoder, Format},
+    refine::Refinement,
 };
 use crate::sql::{self, Kind, Statement};
 use futures_util::StreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     pin::pin,
@@ -20,7 +21,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, MutexGuard, mpsc, watch};
 use tokio_postgres::{
     CancelToken, Client, Row, SimpleQueryMessage, SimpleQueryRow, SimpleQueryStream,
     error::SqlState, types::Type,
@@ -55,6 +56,33 @@ const DISCARD_REST: &str = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET 
 /// Result ids are never reused, so an old id cannot match a newer result.
 static NEXT_RESULT: AtomicU64 = AtomicU64::new(1);
 
+/// What the browser chooses for each run.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Options {
+    /// The most rows a query returns. Statements that change data are never cut short.
+    pub row_limit: Option<u64>,
+    /// The longest one statement may take.
+    pub timeout_ms: Option<u64>,
+    /// When false, statements run in a transaction that stays open until the user ends it.
+    pub autocommit: bool,
+    /// Whether a lost connection may be opened again.
+    pub reconnect: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { row_limit: None, timeout_ms: None, autocommit: true, reconnect: true }
+    }
+}
+
+/// Why Rustgres told Postgres to stop a statement.
+#[derive(Clone, Copy)]
+enum Stopped {
+    ByUser,
+    AfterMs(u64),
+}
+
 type Out = mpsc::Sender<Event>;
 /// Parts of an exported file.
 pub type Parts = mpsc::Sender<std::io::Result<Vec<u8>>>;
@@ -79,6 +107,8 @@ pub struct Session {
     lost: Arc<SyncMutex<Option<PgFail>>>,
     tx: SyncMutex<Tx>,
     reopened: AtomicBool,
+    /// Tells a cancel from a timeout, which Postgres reports alike.
+    stopped: SyncMutex<Option<Stopped>>,
     /// Exports that are running, or whose end nobody has asked for.
     exports: Exports,
     state: Mutex<State>,
@@ -89,6 +119,7 @@ struct State {
     notices: mpsc::Receiver<Event>,
     /// How many of the last columns the running query adds for Rustgres's own use.
     hidden: usize,
+    options: Options,
 }
 
 impl State {
@@ -139,8 +170,14 @@ impl Session {
             lost,
             tx: SyncMutex::new(Tx::Auto),
             reopened: AtomicBool::new(false),
+            stopped: SyncMutex::new(None),
             exports: Exports::default(),
-            state: Mutex::new(State { cursor: None, notices, hidden: 0 }),
+            state: Mutex::new(State {
+                cursor: None,
+                notices,
+                hidden: 0,
+                options: Options::default(),
+            }),
         })
     }
 
@@ -180,8 +217,8 @@ impl Session {
     }
 
     /// Runs statements in order and stops at the first failure.
-    pub async fn run(&self, script: &str, out: Out) {
-        self.run_all(&sql::split(script), 0, out).await;
+    pub async fn run(&self, script: &str, options: Options, out: Out) {
+        self.run_all(&sql::split(script), 0, options, out).await;
     }
 
     /// Runs one query as it is. Text that holds several statements is refused, not split.
@@ -189,12 +226,62 @@ impl Session {
     pub async fn browse(&self, query: String, hidden: usize, out: Out) {
         let end = query.encode_utf16().count();
         let statement = Statement { text: query, start: 0, end, kind: Kind::Cursor };
-        self.run_all(&[statement], hidden, out).await;
+        self.run_all(&[statement], hidden, Options::default(), out).await;
     }
 
-    async fn run_all(&self, statements: &[Statement], hidden: usize, out: Out) {
-        let state = &mut *self.state.lock().await;
+    /// Runs one query again, sorted and filtered. Refuses anything that may change data.
+    pub async fn refine(&self, statement: &str, how: Refinement, options: Options, out: Out) {
+        let refined = {
+            let state = &mut *self.start().await;
+            self.refined(state, statement, &how).await
+        };
+        match refined {
+            Ok(query) => {
+                let end = query.encode_utf16().count();
+                let statement = Statement { text: query, start: 0, end, kind: Kind::Cursor };
+                self.run_all(&[statement], 0, options, out).await;
+            }
+            Err(error) => {
+                let _ = out.send(Event::Failed { index: 0, error, ms: 0 }).await;
+                let _ = out.send(Event::Tx { state: self.tx() }).await;
+            }
+        }
+    }
+
+    async fn refined(
+        &self,
+        state: &mut State,
+        statement: &str,
+        how: &Refinement,
+    ) -> Result<String, PgFail> {
+        let statements = sql::split(statement);
+        let [Statement { text, kind: Kind::Cursor, .. }] = statements.as_slice() else {
+            return Err(rejected("Only the result of a single query can be sorted or filtered."));
+        };
+        self.close_cursor(state).await?;
+        let (prepared, plan) = tokio::join!(self.client.prepare(text), self.plan(text, true));
+        let checked = async {
+            let prepared = prepared?;
+            Ok((prepared, self.side_effects(plan).await?))
+        };
+        let (prepared, side_effects) = match checked.await {
+            Ok(found) => found,
+            Err(e) => return Err(self.failed_statement(false, e).await),
+        };
+        if side_effects == Some(true) {
+            return Err(rejected(
+                "This query calls a function that may change data, so it is not run again to sort \
+                 or filter it.",
+            ));
+        }
+        let names: Vec<&str> = prepared.columns().iter().map(|column| column.name()).collect();
+        how.query(text, &names).map_err(|message| rejected(&message))
+    }
+
+    async fn run_all(&self, statements: &[Statement], hidden: usize, options: Options, out: Out) {
+        let state = &mut *self.start().await;
         state.hidden = hidden;
+        state.options = options;
         if self.reopened.swap(false, Ordering::Relaxed) {
             let message = "The connection had closed and was reopened. Temporary tables and \
                            settings from before are gone.";
@@ -203,19 +290,47 @@ impl Session {
         }
         for (index, statement) in statements.iter().enumerate() {
             let last = index + 1 == statements.len();
-            match self.statement(state, index, statement, last, &out).await {
+            let started = Instant::now();
+            let work = self.statement(state, index, statement, last, &out);
+            match self.limited(options.timeout_ms, work).await {
                 Ok(()) => {}
                 Err(Stop::Closed) => return self.abandon(state).await,
                 Err(Stop::Fail(error)) => {
                     if error.kind == FailKind::Connection {
                         self.set_tx(Tx::Auto);
                     }
-                    let _ = out.send(Event::Failed { index, error }).await;
+                    let ms = started.elapsed().as_millis() as u64;
+                    let _ = out.send(Event::Failed { index, error, ms }).await;
                     break;
                 }
             }
         }
         let _ = out.send(Event::Tx { state: self.tx() }).await;
+    }
+
+    /// Waits for the session to be free.
+    async fn start(&self) -> MutexGuard<'_, State> {
+        let state = self.state.lock().await;
+        self.set_stopped(None);
+        state
+    }
+
+    fn set_stopped(&self, stopped: Option<Stopped>) {
+        *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = stopped;
+    }
+
+    /// Stops the work after `ms`. It then ends with an error of its own, so that it can clean up.
+    async fn limited<T>(&self, ms: Option<u64>, work: impl Future<Output = T>) -> T {
+        let Some(ms) = ms else { return work.await };
+        let mut work = pin!(work);
+        tokio::select! {
+            biased;
+            result = &mut work => return result,
+            () = tokio::time::sleep(Duration::from_millis(ms)) => {}
+        }
+        self.set_stopped(Some(Stopped::AfterMs(ms)));
+        let _ = self.cancel.cancel_query(self.tls.clone()).await;
+        work.await
     }
 
     async fn statement(
@@ -232,6 +347,10 @@ impl Session {
         send(out, event).await?;
         self.close_cursor(state).await?;
         let started = Instant::now();
+        if !state.options.autocommit && self.tx() == Tx::Auto && opens_transaction(statement) {
+            self.exec("BEGIN").await.map_err(|e| self.fail(e))?;
+            self.set_tx(Tx::Open);
+        }
         if let Some(replacement) = self.replacement(text) {
             self.exec(&replacement).await.map_err(|e| self.fail(e))?;
             return send(out, Event::Done { index, rows: 0, ms: 0, end: End::All, open: false })
@@ -339,10 +458,12 @@ impl Session {
             prepared.columns().iter().map(|c| ColumnInfo::new(c.name(), c.type_())).collect();
 
         let mut side_effects = false;
+        let mut limit = state.options.row_limit;
         if use_cursor {
-            match self.declare(text, plan, owns_tx).await {
+            match self.declare(text, plan, owns_tx, limit).await {
                 Ok(found) => {
                     side_effects = found;
+                    limit = limit.filter(|_| !found);
                     if !owns_tx {
                         let release = format!("RELEASE SAVEPOINT {CURSOR}");
                         self.exec(&release).await.map_err(|e| self.fail(e))?;
@@ -385,7 +506,7 @@ impl Session {
                 return Err(self.failed_fetch(state, self.fail(e)).await.into());
             }
         }
-        send(out, Event::Columns { index, result_id, columns }).await?;
+        send(out, Event::Columns { index, result_id, limit, columns }).await?;
         let page = match self.page(state, out).await {
             Ok(page) => page,
             Err(Stop::Fail(fail)) => return Err(self.failed_fetch(state, fail).await.into()),
@@ -414,6 +535,27 @@ impl Session {
         self.client.query_typed(&format!("EXPLAIN (VERBOSE, COSTS OFF) {text}"), &[]).await
     }
 
+    /// Whether a planned query may change data. Absent when it calls no volatile function.
+    async fn side_effects(
+        &self,
+        plan: Result<Vec<Row>, tokio_postgres::Error>,
+    ) -> Result<Option<bool>, tokio_postgres::Error> {
+        let mut names = Vec::new();
+        for line in plan? {
+            names.extend(sql::called_functions(line.try_get(0)?));
+        }
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT bool_or(pronamespace <> 'pg_catalog'::regnamespace
+                            OR proname <> ALL({HARMLESS}::name[]))
+             FROM pg_catalog.pg_proc WHERE proname = ANY($1) AND provolatile = 'v'"
+        );
+        let found = self.client.query_typed(&sql, &[(&names, Type::NAME_ARRAY)]).await?;
+        Ok(found.first().map(|row| row.try_get(0)).transpose()?.flatten())
+    }
+
     /// Declares the cursor, and returns whether the query may have side effects.
     ///
     /// Moving a cursor back makes Postgres work out the rows again. With volatile functions that
@@ -426,28 +568,19 @@ impl Session {
         text: &str,
         plan: Result<Vec<Row>, tokio_postgres::Error>,
         owns_tx: bool,
+        limit: Option<u64>,
     ) -> Result<bool, tokio_postgres::Error> {
-        let mut names = Vec::new();
-        for line in plan? {
-            names.extend(sql::called_functions(line.try_get(0)?));
-        }
-        // Absent when no volatile function is called.
-        let mut side_effects: Option<bool> = None;
-        if !names.is_empty() {
-            let sql = format!(
-                "SELECT bool_or(pronamespace <> 'pg_catalog'::regnamespace
-                                OR proname <> ALL({HARMLESS}::name[]))
-                 FROM pg_catalog.pg_proc WHERE proname = ANY($1) AND provolatile = 'v'"
-            );
-            let found = self.client.query_typed(&sql, &[(&names, Type::NAME_ARRAY)]).await?;
-            side_effects = found.first().map(|row| row.try_get(0)).transpose()?.flatten();
-        }
+        let side_effects = self.side_effects(plan).await?;
         let hold = if side_effects == Some(true) && owns_tx { "WITH HOLD " } else { "" };
+        // Side effects must happen for every row, so a limit cannot apply to them.
+        let limit = limit.filter(|_| side_effects != Some(true));
+        let limited = limit.map(|rows| format!(" LIMIT {rows}")).unwrap_or_default();
         let query = match side_effects {
             // Rows that outlive their transaction are kept anyway.
             Some(_) if hold.is_empty() => {
-                format!("WITH q AS MATERIALIZED (\n{text}\n) SELECT * FROM q")
+                format!("WITH q AS MATERIALIZED (\n{text}\n) SELECT * FROM q{limited}")
             }
+            _ if limit.is_some() => format!("SELECT * FROM (\n{text}\n) AS q{limited}"),
             _ => text.to_owned(),
         };
         self.exec(&format!("DECLARE {CURSOR} SCROLL CURSOR {hold}FOR {query}")).await?;
@@ -524,7 +657,8 @@ impl Session {
                 Some(Ok(SimpleQueryMessage::RowDescription(_))) => {
                     if let Some((index, columns)) = columns {
                         let columns = columns.to_vec();
-                        send(out, Event::Columns { index, result_id: None, columns }).await?;
+                        send(out, Event::Columns { index, result_id: None, limit: None, columns })
+                            .await?;
                     }
                 }
                 Some(Ok(SimpleQueryMessage::Row(row))) => {
@@ -614,7 +748,7 @@ impl Session {
 
     /// Sends one page of an open result, starting at `offset`.
     pub async fn rows(&self, result_id: u64, offset: u64, out: Out) {
-        let state = &mut *self.state.lock().await;
+        let state = &mut *self.start().await;
         let started = Instant::now();
         let result = async {
             self.use_cursor(state, result_id)?;
@@ -634,7 +768,8 @@ impl Session {
             // The browser scrolled on. The unread rows are discarded and the result stays open.
             Err(Stop::Closed) => return,
             Err(Stop::Fail(fail)) => {
-                Event::Failed { index: 0, error: self.failed_page(state, fail).await }
+                let ms = started.elapsed().as_millis() as u64;
+                Event::Failed { index: 0, error: self.failed_page(state, fail).await, ms }
             }
         };
         let _ = out.send(event).await;
@@ -643,7 +778,7 @@ impl Session {
 
     /// Counts all rows of an open result, which makes Postgres run the query to its end.
     pub async fn count(&self, result_id: u64) -> Result<u64, PgFail> {
-        let state = &mut *self.state.lock().await;
+        let state = &mut *self.start().await;
         self.use_cursor(state, result_id)?;
         let count = format!("MOVE ABSOLUTE 0 IN {CURSOR}; MOVE FORWARD ALL IN {CURSOR}");
         let messages = match self.client.simple_query(&count).await {
@@ -662,7 +797,7 @@ impl Session {
     ///
     /// `Ok` is sent for each part. An error ends the file early, so that nobody takes it for whole.
     pub async fn export(&self, result_id: u64, format: Format, key: String, out: Parts) {
-        let state = &mut *self.state.lock().await;
+        let state = &mut *self.start().await;
         let mut rows = 0;
         let error = match self.write_rows(state, result_id, format, &mut rows, &out).await {
             Ok(()) => None,
@@ -746,7 +881,7 @@ impl Session {
         row: u64,
         column: usize,
     ) -> Result<Option<String>, PgFail> {
-        let state = &mut *self.state.lock().await;
+        let state = &mut *self.start().await;
         self.use_cursor(state, result_id)?;
         let fetch = format!("FETCH ABSOLUTE {} FROM {CURSOR}", row.saturating_add(1));
         let messages = match self.client.simple_query(&fetch).await {
@@ -764,7 +899,7 @@ impl Session {
 
     /// Returns the plan of one statement. Analyzing runs it, and then undoes what it did.
     pub async fn explain(&self, statement: &str, analyze: bool) -> Result<String, PgFail> {
-        let state = &mut *self.state.lock().await;
+        let state = &mut *self.start().await;
         let statements = sql::split(statement);
         let [statement] = statements.as_slice() else {
             return Err(rejected("Select one statement to explain."));
@@ -797,7 +932,7 @@ impl Session {
 
     /// Applies statements that must each affect exactly one row. If any does not, none applies.
     pub async fn apply(&self, statements: &[String]) -> Result<(), ApplyFail> {
-        let state = &mut *self.state.lock().await;
+        let state = &mut *self.start().await;
         let error = |index| move |error: PgFail| ApplyFail::Error { index, error: Box::new(error) };
         self.close_cursor(state).await.map_err(error(0))?;
         if self.tx() != Tx::Auto {
@@ -834,6 +969,7 @@ impl Session {
         if !self.is_busy() {
             return Ok(());
         }
+        self.set_stopped(Some(Stopped::ByUser));
         Ok(self.cancel.cancel_query(self.tls.clone()).await?)
     }
 
@@ -873,9 +1009,34 @@ impl Session {
             Some(reason) if e.is_closed() => {
                 PgFail { kind: FailKind::Connection, ..reason.clone() }
             }
-            _ => e.into(),
+            _ => self.explain_stop(e.into()),
         }
     }
+
+    /// Says who stopped a statement, where Postgres only says that it was stopped.
+    fn explain_stop(&self, mut fail: PgFail) -> PgFail {
+        if !fail.is(&SqlState::QUERY_CANCELED) {
+            return fail;
+        }
+        match *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(Stopped::ByUser) => {
+                fail.kind = FailKind::Cancelled;
+                fail.message = "The statement was cancelled.".into();
+            }
+            Some(Stopped::AfterMs(ms)) => {
+                let seconds = ms as f64 / 1000.0;
+                fail.message = format!("Stopped after {seconds} s, the time limit in Settings.");
+            }
+            None => {}
+        }
+        fail
+    }
+}
+
+/// Whether a statement starts a transaction when auto-commit is off, as it does in `psql`.
+fn opens_transaction(statement: &Statement) -> bool {
+    matches!(statement.kind, Kind::Cursor | Kind::Direct)
+        && !sql::refuses_transaction(&statement.text)
 }
 
 fn rejected(message: &str) -> PgFail {

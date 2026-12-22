@@ -4,7 +4,7 @@ use common::{Output, TestDb, both, collect, run};
 use rustgres::pg::{
     event::{FailKind, Tx},
     registry::{Limits, Registry},
-    session::Session,
+    session::{Options, Session},
 };
 use serde_json::json;
 use std::{
@@ -223,7 +223,7 @@ async fn dropped_receiver_cancels_query() {
             let (sender, receiver) = mpsc::channel(64);
             let task = tokio::spawn({
                 let s = s.clone();
-                async move { s.run(script, sender).await }
+                async move { s.run(script, Options::default(), sender).await }
             });
             sleep(Duration::from_millis(200)).await;
             assert_eq!(backends(&db).await, ["active"]);

@@ -5,7 +5,7 @@ use rustgres::pg::{
     catalog::{self, Class, Details, Object},
     connect::ConnConfig,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio_postgres::Client;
 
 async fn setup(db: &TestDb, script: &str) -> Client {
@@ -194,15 +194,18 @@ async fn completion_lists_columns_in_order() {
              create view v as select 1 as one; create table empty();",
         )
         .await;
-        let tables = catalog::completion(&c, "public").await.unwrap();
-        assert_eq!(
-            serde_json::to_value(tables).unwrap(),
-            json!([
-                { "name": "empty", "columns": [] },
-                { "name": "t", "columns": ["z", "a"] },
-                { "name": "v", "columns": ["one"] },
-            ])
-        );
+        let known = catalog::completion(&c, "public").await.unwrap();
+        let columns = |t: &catalog::CompletionTable| -> Vec<String> {
+            t.columns.iter().map(|column| column.name.clone()).collect()
+        };
+        let tables: Vec<_> =
+            known.tables.iter().map(|t| (t.name.as_str(), t.kind, columns(t))).collect();
+        let expected = [
+            ("empty", "table", vec![]),
+            ("t", "table", vec!["z".to_owned(), "a".to_owned()]),
+            ("v", "view", vec!["one".to_owned()]),
+        ];
+        assert_eq!(tables, expected);
     })
     .await;
 }

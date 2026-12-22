@@ -3,7 +3,10 @@
 pub mod app;
 
 use rustgres::{
-    pg::{connect::ConnConfig, session::Session},
+    pg::{
+        connect::ConnConfig,
+        session::{Options, Session},
+    },
     store::SslMode,
 };
 use serde_json::Value;
@@ -72,6 +75,7 @@ fn server(version: u32) -> ConnConfig {
         ssl_mode: SslMode::Disable,
         ca_cert: None,
         read_only: false,
+        default_schema: None,
     }
 }
 
@@ -144,5 +148,5 @@ pub async fn collect<F: Future<Output = ()>>(
 }
 
 pub async fn run(session: &Session, script: &str) -> Output {
-    collect(|out| session.run(script, out)).await
+    collect(|out| session.run(script, Options::default(), out)).await
 }

@@ -73,10 +73,26 @@ impl Registry {
         tab: &str,
         config: &ConnConfig,
     ) -> Result<Arc<Session>, PgFail> {
+        self.reopen(tab, config, true).await
+    }
+
+    /// Like [`Registry::get_or_open`], but opens a lost session again only when `allowed`.
+    pub async fn reopen(
+        &self,
+        tab: &str,
+        config: &ConnConfig,
+        allowed: bool,
+    ) -> Result<Arc<Session>, PgFail> {
         let reopened = match self.next(tab, config)? {
             Next::Session(session) => return Ok(session),
             Next::Open { reopened } => reopened,
         };
+        if reopened && !allowed {
+            // Asking again must not open it either.
+            lock(&self.entries).timed_out.insert(tab.to_owned(), false);
+            let message = "This tab's connection was closed. Reconnect to go on.";
+            return Err(PgFail::new(FailKind::Connection, message));
+        }
         let opened = Arc::new(Session::open(config).await?);
         opened.set_reopened(reopened);
         // Another request may have opened one meanwhile. Keep the first.

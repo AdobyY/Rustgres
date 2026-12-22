@@ -34,6 +34,8 @@ pub struct Form {
     ca_cert: Option<String>,
     read_only: bool,
     color: Option<String>,
+    #[serde(default)]
+    default_schema: Option<String>,
 }
 
 impl Form {
@@ -55,6 +57,7 @@ impl Form {
             self.name = format!("{} on {}", self.database, self.host);
         }
         self.ca_cert = self.ca_cert.filter(|pem| !pem.trim().is_empty());
+        self.default_schema = self.default_schema.filter(|name| !name.trim().is_empty());
         Ok(self)
     }
 
@@ -70,6 +73,7 @@ impl Form {
             ca_cert: self.ca_cert,
             read_only: self.read_only,
             color: self.color,
+            default_schema: self.default_schema,
             has_password: false,
         }
     }
@@ -95,6 +99,7 @@ pub async fn resolve(app: &AppState, id: &str) -> Result<ConnConfig> {
             ssl_mode: c.ssl_mode,
             ca_cert: c.ca_cert,
             read_only: c.read_only,
+            default_schema: c.default_schema,
         })
     })
     .await
@@ -136,6 +141,7 @@ pub async fn list(State(app): State<AppState>) -> Result<Json<Vec<SavedConnectio
             ca_cert: None,
             read_only: false,
             color: None,
+            default_schema: None,
             has_password: c.password.is_some(),
         };
         connections.insert(0, env);
@@ -224,6 +230,7 @@ pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result
         ssl_mode: form.ssl_mode,
         ca_cert: form.ca_cert,
         read_only: form.read_only,
+        default_schema: form.default_schema,
     };
     let connected = config.connect().await?;
     let row = connected.client.query_one("SHOW server_version", &[]).await;
@@ -251,5 +258,6 @@ pub async fn parse_url(Json(body): Json<Url>) -> Result<Json<Form>> {
         ca_cert: None,
         read_only: false,
         color: None,
+        default_schema: None,
     }))
 }

@@ -35,6 +35,9 @@ pub enum Event {
         /// Present when more rows can be fetched later.
         #[serde(skip_serializing_if = "Option::is_none")]
         result_id: Option<u64>,
+        /// The most rows it can have, when the run set a limit.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
         columns: Vec<ColumnInfo>,
     },
     /// Sent as a bare array.
@@ -55,6 +58,7 @@ pub enum Event {
     Failed {
         index: usize,
         error: PgFail,
+        ms: u64,
     },
     Tx {
         state: Tx,
@@ -143,6 +147,8 @@ pub enum Tx {
 pub enum FailKind {
     /// Postgres refused the statement.
     Sql,
+    /// The user stopped the statement.
+    Cancelled,
     /// The connection could not be made, or was lost.
     Connection,
     /// Nothing listens at the address.

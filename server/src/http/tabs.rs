@@ -6,12 +6,13 @@ use crate::{
         catalog::{self, TableMeta},
         connect::ConnConfig,
         edit::{self, ApplyFail, Change, Sort},
-        event::{Cell, ColumnInfo, Event, Tx},
+        event::{Cell, ColumnInfo, End, Event, FailKind, Tx},
         export::{Encoder, Format},
-        session::{Exported, Session},
+        refine::Refinement,
+        session::{Exported, Options, Session},
     },
     sql,
-    store::{EditorTab, HistoryItem, SaveTab, Store},
+    store::{EditorTab, HistoryStatus, NewHistory, SaveTab, Store},
 };
 use axum::{
     Json,
@@ -25,7 +26,6 @@ use serde_json::{Value, json};
 use std::{convert::Infallible, sync::Arc};
 use tokio::{sync::mpsc, task::JoinHandle};
 
-const HISTORY_SHOWN: u32 = 200;
 /// Events waiting for a slow browser.
 const QUEUE: usize = 64;
 
@@ -97,6 +97,8 @@ pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Resu
 pub struct Run {
     connection_id: String,
     script: String,
+    #[serde(default)]
+    options: Options,
 }
 
 pub async fn run(
@@ -105,12 +107,12 @@ pub async fn run(
     Json(body): Json<Run>,
 ) -> Result<Response> {
     let config = resolve(&app, &body.connection_id).await?;
-    let session = app.sessions.get_or_open(&id, &config).await?;
+    let session = app.sessions.reopen(&id, &config, body.options.reconnect).await?;
     if sql::split(&body.script).iter().any(|statement| sql::needs_table_alone(&statement.text)) {
         app.sessions.release_results(&id, &config).await;
     }
     let (sender, receiver) = mpsc::channel(QUEUE);
-    tokio::spawn(async move { session.run(&body.script, sender).await });
+    tokio::spawn(async move { session.run(&body.script, body.options, sender).await });
     let history = Recorder {
         store: app.store.clone(),
         connection_id: body.connection_id,
@@ -118,6 +120,32 @@ pub async fn run(
         last: None,
     };
     Ok(stream(receiver, Some(history)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Refine {
+    connection_id: String,
+    statement: String,
+    #[serde(flatten)]
+    how: Refinement,
+    #[serde(default)]
+    options: Options,
+}
+
+/// Runs a query again, sorted and filtered. The history keeps only what the user wrote.
+pub async fn refine(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Refine>,
+) -> Result<Response> {
+    let config = resolve(&app, &body.connection_id).await?;
+    let session = app.sessions.reopen(&id, &config, body.options.reconnect).await?;
+    let (sender, receiver) = mpsc::channel(QUEUE);
+    tokio::spawn(async move {
+        session.refine(&body.statement, body.how, body.options, sender).await;
+    });
+    Ok(stream(receiver, None))
 }
 
 #[derive(Deserialize)]
@@ -263,10 +291,17 @@ pub struct Script {
     script: String,
 }
 
-/// Finds the statements in a script, so the editor needs no splitter of its own.
+/// Finds the statements in a script, so the editor needs no splitter of its own. Those that can
+/// destroy a lot of data say how.
 pub async fn split(Json(body): Json<Script>) -> Json<Value> {
-    let range = |s: crate::sql::Statement| json!({ "start": s.start, "end": s.end });
-    Json(crate::sql::split(&body.script).into_iter().map(range).collect())
+    let describe = |s: sql::Statement| {
+        let mut found = json!({ "start": s.start, "end": s.end });
+        if let Some(risk) = sql::risk(&s.text) {
+            found["risk"] = json!(risk);
+        }
+        found
+    };
+    Json(sql::split(&body.script).into_iter().map(describe).collect())
 }
 
 fn session(app: &AppState, tab: &str) -> Result<Arc<Session>> {
@@ -423,34 +458,11 @@ pub async fn ping(State(app): State<AppState>, Json(body): Json<Ping>) -> Status
     StatusCode::NO_CONTENT
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistoryQuery {
-    connection_id: String,
-    #[serde(default)]
-    q: String,
-}
-
-pub async fn history(
-    State(app): State<AppState>,
-    Query(query): Query<HistoryQuery>,
-) -> Result<Json<Vec<HistoryItem>>> {
-    let find =
-        move |store: &Store| Ok(store.history(&query.connection_id, &query.q, HISTORY_SHOWN)?);
-    app.with_store(find).await.map(Json)
-}
-
-pub async fn clear_history(
-    State(app): State<AppState>,
-    Query(query): Query<HistoryQuery>,
-) -> Result<StatusCode> {
-    app.with_store(move |store| Ok(store.clear_history(&query.connection_id)?)).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 fn check_setting(name: &str) -> Result<()> {
     match name {
-        "theme" | "layout" => Ok(()),
+        "theme" | "layout" | "preferences" => Ok(()),
+        // Followed by the connection and the schema.
+        _ if name.strip_prefix("diagram.").is_some_and(|rest| rest.contains('.')) => Ok(()),
         _ => Err(ApiError::not_found("The setting")),
     }
 }
@@ -513,22 +525,48 @@ impl Recorder {
     fn observe(&mut self, event: &Event) {
         match event {
             Event::Statement { sql, .. } => self.running = Some(sql.clone()),
-            Event::Done { ms, .. } => self.record(Some(*ms as i64), None),
-            Event::Failed { error, .. } => self.record(None, Some(error.message.clone())),
+            Event::Done { ms, rows, end, .. } => {
+                let partial = matches!(end, End::More | End::FirstPage);
+                self.record(HistoryStatus::Ok, |entry| {
+                    entry.ms = Some(*ms as i64);
+                    entry.rows = Some(*rows as i64);
+                    entry.rows_partial = partial;
+                });
+            }
+            Event::Failed { error, ms, .. } => {
+                let status = match error.kind {
+                    FailKind::Cancelled => HistoryStatus::Cancelled,
+                    _ => HistoryStatus::Failed,
+                };
+                self.record(status, |entry| {
+                    entry.ms = Some(*ms as i64);
+                    entry.error = Some(error.message.clone());
+                });
+            }
             _ => {}
         }
     }
 
-    fn record(&mut self, ms: Option<i64>, error: Option<String>) {
+    fn record(&mut self, status: HistoryStatus, complete: impl FnOnce(&mut NewHistory)) {
         let Some(sql) = self.running.take() else { return };
-        let (store, connection_id) = (self.store.clone(), self.connection_id.clone());
+        let mut entry = NewHistory {
+            connection_id: self.connection_id.clone(),
+            sql,
+            ms: None,
+            rows: None,
+            rows_partial: false,
+            status,
+            error: None,
+        };
+        complete(&mut entry);
+        let store = self.store.clone();
         let last = self.last.take();
         self.last = Some(tokio::spawn(async move {
             if let Some(last) = last {
                 let _ = last.await;
             }
             let write = move || {
-                if let Err(e) = store.add_history(&connection_id, &sql, ms, error.as_deref()) {
+                if let Err(e) = store.add_history(&entry) {
                     eprintln!("Cannot save history: {e}");
                 }
             };
@@ -539,6 +577,8 @@ impl Recorder {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.record(None, Some("Stopped before it finished.".into()));
+        self.record(HistoryStatus::Cancelled, |entry| {
+            entry.error = Some("Stopped before it finished.".into());
+        });
     }
 }
