@@ -1,0 +1,85 @@
+# Publishes the image when a version tag is pushed:
+#   git tag v0.1.0 && git push origin v0.1.0
+# The tag must match the version in server/Cargo.toml.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/ricardojvsoares/rustgres
+  # Passed through the environment, so that a tag's name is never run as a command.
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' server/Cargo.toml | head -n 1)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag is $TAG, but server/Cargo.toml says $version."
+            exit 1
+          fi
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  # Each image is built and started on its own kind of processor.
+  image:
+    needs: ci
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          docker build -t "$IMAGE:${TAG#v}-$ARCH" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.description=A small, fast Postgres IDE" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            --label "org.opencontainers.image.version=${TAG#v}" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+      - name: Start it
+        run: |
+          docker run -d --name rustgres -p 127.0.0.1:8432:8432 -e RUSTGRES_PASSWORD=test "$IMAGE:${TAG#v}-$ARCH"
+          curl -sSf --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8432/healthz
+      - name: Push
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:${TAG#v}-$ARCH"
+
+  # One name for both images. A version such as 1.0.0-rc.1 does not become "latest".
+  publish:
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: Publish
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          version=${TAG#v}
+          names=(-t "$IMAGE:$version")
+          case "$version" in *-*) ;; *) names+=(-t "$IMAGE:latest") ;; esac
+          docker buildx imagetools create "${names[@]}" "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
+          docker buildx imagetools inspect "$IMAGE:$version"

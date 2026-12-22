@@ -197,6 +197,10 @@ cd .. && node scripts/budgets.mjs
 
 `server/` is the Rust server, and `web/` is the Svelte interface that it embeds.
 
+To release a version, set it in `server/Cargo.toml`, run `cargo check` so that
+`Cargo.lock` follows, commit, and push a tag such as `v0.1.0`. If all checks
+pass, the image is published to `ghcr.io/ricardojvsoares/rustgres`.
+
 ## Licence
 
 [MIT](LICENSE)
