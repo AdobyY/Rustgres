@@ -186,9 +186,11 @@
   }
 
   function keys(event: KeyboardEvent) {
-    if (event.target !== box || !total) return;
+    if (event.target !== box) return;
     const { row, column } = cursor;
     const control = event.ctrlKey || event.metaKey;
+    // The way to the end waits for the rows. Every other key needs one that is there.
+    if (!total && !(control && event.key === "End")) return;
     const page = Math.max(1, Math.floor(viewport / rowHeight) - 1);
     const extend = event.shiftKey;
     const key = event.key;

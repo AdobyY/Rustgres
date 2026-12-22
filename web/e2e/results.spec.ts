@@ -137,3 +137,13 @@ test("Escape in a dialog does not stop the statement behind it", async ({ worksp
   await page.keyboard.press("Escape");
   await expect(cell(page, "finished")).toBeVisible();
 });
+
+test("the way to the end can be asked for before the first row is there", async ({ workspace: page }) => {
+  await editor(page).fill("select g as a, g * 2 as b from generate_series(1, 3) g where pg_sleep(0.5) is not null");
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByRole("grid")).toBeVisible();
+  await expect(page.getByRole("gridcell")).toHaveCount(0);
+  await page.getByRole("grid").focus();
+  await page.keyboard.press("Control+End");
+  await expect(page.locator("[role=gridcell].active")).toHaveText("6");
+});
