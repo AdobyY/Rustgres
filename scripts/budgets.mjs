@@ -91,6 +91,9 @@ async function pageLoad(url) {
   }
 }
 
+// Shows the reason on the page of a CI run, which needs no login to read.
+const report = (message) => process.env.GITHUB_ACTIONS && console.log(`::error title=Budgets::${message}`);
+
 const results = {};
 cleanUp();
 try {
@@ -108,7 +111,9 @@ try {
   const started = new Date(docker("inspect", "-f", "{{.State.StartedAt}}", APP)).getTime();
   const url = `http://${docker("port", APP, "8432").split("\n")[0]}`;
   while (!(await fetch(`${url}/healthz`).then((r) => r.ok, () => false))) await sleep(10);
-  results.Startup = Math.max(0, Date.now() - started);
+  // The server's own message, so that the time the docker commands take is left out.
+  const ready = docker("logs", "-t", APP).match(/^(\S+) Rustgres is ready/m)[1];
+  results.Startup = new Date(ready).getTime() - started;
 
   const json = (body) => ({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const login = await fetch(`${url}/api/login`, json({ password: PASSWORD }));
@@ -152,6 +157,9 @@ try {
   if (count !== ROWS) throw new Error(`Wrong count ${count}`);
   results["Memory while reading 1,000,000 rows"] = Math.max(memory(), peakMemory());
   console.log(`Average time per ${PAGE}-row page: ${perPage.toFixed(1)} ms`);
+} catch (e) {
+  report(String(e.message).replaceAll("\n", "%0A"));
+  throw e;
 } finally {
   cleanUp();
 }
@@ -161,6 +169,8 @@ for (const [name, [limit, unit]] of Object.entries(LIMITS)) {
   const value = results[name];
   const ok = value <= limit;
   failed ||= !ok;
-  console.log(`${ok ? "ok  " : "OVER"} ${name}: ${value.toFixed(1)} ${unit} (limit ${limit} ${unit})`);
+  const line = `${name}: ${value.toFixed(1)} ${unit} (limit ${limit} ${unit})`;
+  console.log(`${ok ? "ok  " : "OVER"} ${line}`);
+  if (!ok) report(line);
 }
 process.exit(failed ? 1 : 0);

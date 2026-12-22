@@ -10,7 +10,7 @@ browser, and work on your databases.
   <img alt="Rustgres: the schema tree on the left, a query with its result on the right" src="docs/images/query-dark.png">
 </picture>
 
-| 3.4 MB | 0.6 s | 164 KB | 6 MB |
+| 3.4 MB | 0.15 s | 164 KB | 6 MB |
 |:---:|:---:|:---:|:---:|
 | compressed image | from start to ready | first page load | memory while reading 1,000,000 rows |
 
@@ -165,13 +165,13 @@ other sites.
 
 ## Size and speed
 
-Measured with `node scripts/budgets.mjs` on 2026-12-21, on an amd64 PC with
+Measured with `node scripts/budgets.mjs` on 2026-12-22, on an amd64 PC with
 Docker Desktop. CI fails when a limit is exceeded.
 
 | | Measured | Limit |
 |---|---|---|
 | Image, compressed | 3.4 MB | 20 MB |
-| Start until ready | 0.6 s | 1 s |
+| Start until ready | 0.15 s | 1 s |
 | First page load, compressed | 164 KB | 250 KB |
 | Memory when idle | 3 MB | 30 MB |
 | Memory while reading 1,000,000 rows | 6 MB | 60 MB |
