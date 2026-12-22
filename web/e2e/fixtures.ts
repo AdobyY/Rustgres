@@ -86,6 +86,8 @@ export const test = base.extend<{ backend: Backend; workspace: Page }>({
     await login(page);
     // Tests may add connections of their own, which this page must not pick up.
     await expect(page.getByRole("textbox", { name: "SQL" })).toBeVisible();
+    // Requests that are still on their way would mix with those of the test.
+    await expect(page.getByRole("treeitem", { name: "public", exact: true })).toBeVisible();
     await use(page);
   },
 });
