@@ -42,7 +42,21 @@ and pgAdmin felt heavy and slow to me. Rustgres does less, and does it quickly.
 
 ## Quick start
 
-With a sample database to try it on:
+```sh
+docker run -d --name rustgres \
+  -p 127.0.0.1:8432:8432 \
+  -v rustgres:/data \
+  --add-host host.docker.internal:host-gateway \
+  -e RUSTGRES_PASSWORD=choose-one \
+  ghcr.io/ricardojvsoares/rustgres
+```
+
+Open <http://localhost:8432> and enter the password you chose. The image runs on
+amd64 and arm64.
+
+## With a sample database
+
+To try it without a database of your own:
 
 ```sh
 git clone https://github.com/ricardojvsoares/Rustgres.git rustgres && cd rustgres
@@ -50,23 +64,9 @@ echo "RUSTGRES_PASSWORD=choose-one" > .env
 docker compose up -d --wait
 ```
 
-Open <http://localhost:8432> and enter the password you chose. The first start
-builds the image, which takes a few minutes. No image is published yet.
-
-`docker compose down` stops it and keeps your data. Adding `-v` also deletes the
-data, including the sample database.
-
-## Without Compose
-
-```sh
-docker build -t rustgres .
-docker run -d --name rustgres \
-  -p 127.0.0.1:8432:8432 \
-  -v rustgres:/data \
-  --add-host host.docker.internal:host-gateway \
-  -e RUSTGRES_PASSWORD=choose-one \
-  rustgres
-```
+The first start builds the image, which takes a few minutes. `docker compose
+down` stops it and keeps your data. Adding `-v` also deletes the data, including
+the sample database.
 
 ## Connecting to your databases
 
