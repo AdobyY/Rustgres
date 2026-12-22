@@ -147,7 +147,9 @@ impl Store {
             Some(key) => key,
             None => crypto::load_or_create_key(&dir.join("key"))?,
         };
-        let db = Connection::open(dir.join("rustgres.db"))?;
+        let path = dir.join("rustgres.db");
+        keep_private(&path)?;
+        let db = Connection::open(path)?;
         // Exclusive locking avoids shared memory, which some mounted volumes do not support.
         db.execute_batch(
             "PRAGMA locking_mode = EXCLUSIVE;
@@ -357,6 +359,24 @@ fn tab_from_row(row: &Row) -> rusqlite::Result<EditorTab> {
         position: row.get(4)?,
         revision: row.get(5)?,
     })
+}
+
+/// Lets only the owner read the file, because history may hold secrets. SQLite gives the files
+/// beside it the same permissions.
+fn keep_private(path: &Path) -> Result<()> {
+    let io = |e: std::io::Error| StoreError::Other(format!("Cannot use {}: {e}", path.display()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path).map_err(io)?;
+    // Some mounted folders do not support permissions. That must not stop Rustgres.
+    #[cfg(unix)]
+    if let Err(e) = file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600)) {
+        eprintln!("Cannot make {} private: {e}", path.display());
+    }
+    drop(file);
+    Ok(())
 }
 
 fn check_writable(dir: &Path) -> Result<()> {

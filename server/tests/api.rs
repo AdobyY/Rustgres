@@ -312,3 +312,31 @@ async fn an_unused_result_does_not_block_schema_changes() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_saved_password_goes_only_to_its_server() {
+    both(|db| async move {
+        let url = "postgres://postgres:test@db.internal/d?sslmode=disable".to_owned();
+        let app = App::with(|config| config.database_url = Some(url)).login().await;
+        let saved = app.post("/api/connections", form(&db)).await.ok().json();
+        let id = saved["id"].as_str().unwrap();
+        for (field, value) in [("host", json!("127.0.0.9")), ("port", json!(1))] {
+            let mut moved = form(&db);
+            moved["password"] = json!(null);
+            moved[field] = value;
+            let r = app.put(&format!("/api/connections/{id}"), moved.clone()).await;
+            assert_eq!((r.status.as_u16(), &r.json()["error"]["code"]), (400, &json!("invalid")));
+            moved["id"] = json!(id);
+            let r = app.post("/api/connections/test", moved.clone()).await;
+            assert_eq!(r.status, 400, "{:?}", r.json());
+            moved["id"] = json!("env");
+            assert_eq!(app.post("/api/connections/test", moved.clone()).await.status, 400);
+        }
+        assert_eq!(app.get("/api/connections").await.json()[1]["host"], json!(db.config.host));
+        // With the password entered again, the connection may move.
+        let mut moved = form(&db);
+        moved["host"] = json!("127.0.0.9");
+        app.put(&format!("/api/connections/{id}"), moved).await.ok();
+    })
+    .await;
+}

@@ -23,7 +23,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{convert::Infallible, sync::Arc};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::JoinHandle};
 
 const HISTORY_SHOWN: u32 = 200;
 /// Events waiting for a slow browser.
@@ -111,8 +111,12 @@ pub async fn run(
     }
     let (sender, receiver) = mpsc::channel(QUEUE);
     tokio::spawn(async move { session.run(&body.script, sender).await });
-    let history =
-        Recorder { store: app.store.clone(), connection_id: body.connection_id, running: None };
+    let history = Recorder {
+        store: app.store.clone(),
+        connection_id: body.connection_id,
+        running: None,
+        last: None,
+    };
     Ok(stream(receiver, Some(history)))
 }
 
@@ -478,6 +482,10 @@ fn stream(receiver: mpsc::Receiver<Event>, history: Option<Recorder>) -> Respons
     let lines = futures_util::stream::unfold(state, |(mut receiver, mut history)| async move {
         let mut events = Vec::with_capacity(QUEUE);
         if receiver.recv_many(&mut events, QUEUE).await == 0 {
+            // Once the browser sees the end, it can read the whole run in the history.
+            if let Some(last) = history.as_mut().and_then(|history| history.last.take()) {
+                let _ = last.await;
+            }
             return None;
         }
         let mut bytes = Vec::new();
@@ -497,6 +505,8 @@ struct Recorder {
     store: Arc<Store>,
     connection_id: String,
     running: Option<String>,
+    /// The entry being written, which must come before the next one.
+    last: Option<JoinHandle<()>>,
 }
 
 impl Recorder {
@@ -512,11 +522,18 @@ impl Recorder {
     fn record(&mut self, ms: Option<i64>, error: Option<String>) {
         let Some(sql) = self.running.take() else { return };
         let (store, connection_id) = (self.store.clone(), self.connection_id.clone());
-        tokio::task::spawn_blocking(move || {
-            if let Err(e) = store.add_history(&connection_id, &sql, ms, error.as_deref()) {
-                eprintln!("Cannot save history: {e}");
+        let last = self.last.take();
+        self.last = Some(tokio::spawn(async move {
+            if let Some(last) = last {
+                let _ = last.await;
             }
-        });
+            let write = move || {
+                if let Err(e) = store.add_history(&connection_id, &sql, ms, error.as_deref()) {
+                    eprintln!("Cannot save history: {e}");
+                }
+            };
+            let _ = tokio::task::spawn_blocking(write).await;
+        }));
     }
 }
 

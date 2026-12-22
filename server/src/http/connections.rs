@@ -100,6 +100,15 @@ pub async fn resolve(app: &AppState, id: &str) -> Result<ConnConfig> {
     .await
 }
 
+/// A saved password must not reach another server just because someone is logged in.
+fn check_same_server(saved: &ConnConfig, form: &Form) -> Result<()> {
+    if saved.password.is_none() || (&saved.host, saved.port) == (&form.host, form.port) {
+        return Ok(());
+    }
+    let message = "Enter the password again. The saved one is only for the previous host and port.";
+    Err(ApiError::invalid(message))
+}
+
 /// `main` has already checked that the address is valid.
 fn env_connection(app: &AppState) -> Option<ConnConfig> {
     ConnConfig::from_url(app.config.database_url.as_deref()?).ok()
@@ -161,7 +170,12 @@ pub async fn update(
 ) -> Result<Json<SavedConnection>> {
     refuse_env(&id)?;
     let form = form.check()?;
-    resolve_exists(&app, &id).await?;
+    if form.password.is_none() {
+        check_same_server(&resolve(&app, &id).await?, &form)?;
+    } else {
+        // Not `resolve`, which fails when the key is lost and the password must be entered again.
+        resolve_exists(&app, &id).await?;
+    }
     save(&app, id, form).await
 }
 
@@ -194,7 +208,11 @@ pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Resu
 pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result<Json<Value>> {
     let form = form.check()?;
     let password = match (&form.password, &form.id) {
-        (None, Some(id)) => resolve(&app, id).await?.password,
+        (None, Some(id)) => {
+            let saved = resolve(&app, id).await?;
+            check_same_server(&saved, &form)?;
+            saved.password
+        }
         (password, _) => password.clone(),
     };
     let config = ConnConfig {

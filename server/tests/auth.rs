@@ -99,3 +99,10 @@ async fn security_headers_are_always_set() {
     }
     assert_eq!(app.get("/api/me").await.header("cache-control").as_deref(), Some("no-store"));
 }
+
+#[tokio::test]
+async fn strangers_cannot_send_large_bodies() {
+    let app = App::new();
+    let r = app.post("/api/login", json!({ "password": "x".repeat(100_000) })).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+}

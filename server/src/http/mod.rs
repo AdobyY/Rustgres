@@ -15,6 +15,8 @@ use axum::{
 };
 
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
+/// For requests from people who have not logged in.
+const LOGIN_BODY_LIMIT: usize = 16 * 1024;
 
 /// CodeMirror adds style elements, so inline styles must be allowed.
 const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; \
@@ -61,7 +63,7 @@ pub fn router(state: AppState) -> Router {
         .layer(from_fn_with_state(state.clone(), auth::require_login));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route("/api/login", post(auth::login))
+        .route("/api/login", post(auth::login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)))
         .nest("/api", private)
         .fallback(files::serve)
         .layer(from_fn(auth::require_same_origin))

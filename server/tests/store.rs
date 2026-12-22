@@ -192,3 +192,28 @@ fn unwritable_dir_names_path_and_fix() {
     assert!(message.contains(path.to_str().unwrap()), "{message}");
     assert!(message.contains("10001"), "{message}");
 }
+
+#[cfg(unix)]
+#[test]
+fn only_the_owner_can_read_saved_data() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let check = || {
+        for file in std::fs::read_dir(dir.path()).unwrap() {
+            let file = file.unwrap();
+            let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{:?}", file.file_name());
+        }
+    };
+    let store = Store::open(dir.path(), None).unwrap();
+    store.set_setting("theme", "dark").unwrap();
+    assert!(dir.path().join("rustgres.db-wal").exists());
+    check();
+    drop(store);
+    // Files made by an earlier version are corrected.
+    let db = dir.path().join("rustgres.db");
+    std::fs::set_permissions(&db, PermissionsExt::from_mode(0o644)).unwrap();
+    let store = Store::open(dir.path(), None).unwrap();
+    store.set_setting("theme", "light").unwrap();
+    check();
+}
