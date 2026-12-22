@@ -36,7 +36,9 @@ to deal with them:
 - Anyone who is logged in can run any SQL that the database user may run.
 - The generated encryption key is stored beside the data, unless you supply
   `RUSTGRES_KEY`.
-- History and open tabs are stored unencrypted.
+- History, saved queries and open tabs are stored unencrypted. Passwords in
+  `PASSWORD '…'` and in connection strings are removed from the history, but
+  other secrets in your SQL are not recognised.
 - The read-only switch prevents accidents, not attacks.
 - The SSL modes `prefer` and `require` do not check the server's certificate.
   Use `verify-full` for that.

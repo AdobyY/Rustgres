@@ -51,7 +51,7 @@ jobs:
         run: |
           docker build -t "$IMAGE:${TAG#v}-$ARCH" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.description=A small, fast Postgres IDE" \
+            --label "org.opencontainers.image.description=A calmer place for PostgreSQL" \
             --label "org.opencontainers.image.licenses=MIT" \
             --label "org.opencontainers.image.version=${TAG#v}" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" .

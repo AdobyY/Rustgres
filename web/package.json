@@ -1,5 +1,7 @@
 {
   "name": "rustgres-web",
+  "description": "The interface of Rustgres, a calmer place for PostgreSQL",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {

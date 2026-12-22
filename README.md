@@ -1,20 +1,30 @@
-# Rustgres
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/rustgres-logo-dark.svg">
+  <img alt="Rustgres" src="docs/brand/rustgres-logo.svg" width="260">
+</picture>
 
-**A small, fast Postgres IDE in a Docker image.** Start the container, open a
-browser, and work on your databases.
+# A calmer place for PostgreSQL
+
+Rustgres is a small PostgreSQL workspace that runs in one Docker image. Start
+the container, open a browser, and work on your databases.
 
 [![CI](https://github.com/ricardojvsoares/Rustgres/actions/workflows/ci.yml/badge.svg)](https://github.com/ricardojvsoares/Rustgres/actions/workflows/ci.yml)
 
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset="docs/images/query-light.png">
-  <img alt="Rustgres: the schema tree on the left, a query with its result on the right" src="docs/images/query-dark.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/query-dark.png">
+  <img alt="Rustgres: the schema tree on the left, a query with its result on the right" src="docs/images/query-light.png">
 </picture>
 
-| 3.4 MB | 0.15 s | 164 KB | 6 MB |
+| 4.1 MB | 0.14 s | 278 KB | 7 MB |
 |:---:|:---:|:---:|:---:|
-| compressed image | from start to ready | first page load | memory while reading 1,000,000 rows |
+| compressed image | from start to ready | first page load, with fonts | memory while reading 1,000,000 rows |
 
 [How these are measured](#size-and-speed). CI fails if they grow past their limits.
+
+[Quick start](#quick-start) · [Connecting](#connecting-to-your-databases) ·
+[Using it](#using-rustgres) · [Shortcuts](#keyboard-shortcuts) ·
+[Settings](#server-settings) · [Your data](#your-data) ·
+[Security](#security-please-read) · [Development](#development)
 
 ## Why
 
@@ -25,20 +35,14 @@ and pgAdmin felt heavy and slow to me. Rustgres does less, and does it quickly.
   million rows, or jump to the last one.
 - **You see the SQL before it runs.** Edit rows in the grid, review the exact
   statements, then apply them in one transaction.
+- **An editor that knows your database.** It suggests your tables, columns and
+  functions, formats SQL, and stops a running statement in Postgres itself.
+- **A history you can use.** Search, filter, pin and rerun what you ran, and see
+  which queries are slow.
 - **Everything works from the keyboard.** `Ctrl+K` lists every command.
-- **SQL with completion.** Run one statement or a whole script, cancel it, read
-  its plan, and search your history.
-- **Schemas at a glance:** columns, indexes, constraints and DDL.
-- **CSV and JSON export** of whole results.
 - **Private.** No telemetry, and nothing is loaded from other sites.
 
-![A query over a million rows, a jump to the last one, then a table opened and edited from the keyboard](docs/images/demo.gif)
-
-### Edit rows, then review the SQL
-
-![Three staged changes: a new row in green, an edited price in amber, a deleted row in red](docs/images/edit.png)
-
-![The DELETE, UPDATE and INSERT statements for these changes, with an Apply button](docs/images/review.png)
+![A query over a million rows, a jump to the last one, then a price edited from the keyboard and reviewed as SQL](docs/images/demo.gif)
 
 ## Quick start
 
@@ -84,7 +88,114 @@ Rustgres supports Postgres 15 to 19. Each tab keeps its own connection, so
 poolers in transaction mode, such as PgBouncer with `pool_mode = transaction`,
 do not work.
 
-## Settings
+## Using Rustgres
+
+### Write and run
+
+`Ctrl+Enter` runs the statement at the cursor, or the selection.
+`Ctrl+Shift+Enter` runs everything. **Stop** cancels the statement in Postgres.
+**Format** tidies the selection or the statement at the cursor, and leaves your
+text alone if it cannot read it. **Explain** shows the plan. Before a `DROP`, a
+`TRUNCATE`, or an `UPDATE` or `DELETE` without `WHERE`, Rustgres asks first.
+
+### Results
+
+Click a heading to sort, or use **Filter**. Both run the query again in
+Postgres, so they cover all rows and not only the ones you see. They work for a
+single plain query, and Rustgres says why when it cannot do it. Copy cells or
+rows, move by page or scroll, and export the whole result as CSV or JSON.
+
+### Edit rows
+
+Open a table, change cells, add or delete rows, then review the SQL and apply
+it. Nothing changes before you choose **Apply**.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/edit-dark.png">
+  <img alt="A table with an edited cell and a deleted row, and a button to review 2 changes" src="docs/images/edit-light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/review-dark.png">
+  <img alt="The DELETE and UPDATE statements for these changes, with an Apply button" src="docs/images/review-light.png">
+</picture>
+
+### Explorer and menus
+
+Right-click a table, view, function, sequence, type or schema, or press
+`Shift+F10`. You can view data, generate `SELECT`, `INSERT` and `UPDATE`, copy
+names, refresh only that object, and drop it after seeing the exact statement.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/menu-dark.png">
+  <img alt="The menu of a table in the explorer" src="docs/images/menu-light.png">
+</picture>
+
+### Diagrams
+
+**Open diagram** in a schema's menu draws its tables and foreign keys. Drag
+tables, scroll to move, and hold `Ctrl` while scrolling to zoom. Your layout is
+remembered. A diagram shows up to 60 tables, and asks you to choose when a
+schema has more.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/diagram-dark.png">
+  <img alt="Seven tables joined by lines that show their foreign keys" src="docs/images/diagram-light.png">
+</picture>
+
+### History, statistics and saved queries
+
+The history keeps each statement with its result, duration and row count.
+Statistics are made from that history, so they cover only what you ran in
+Rustgres, and clearing the history clears them. Queries worth keeping can be
+saved with `Ctrl+S`, in folders and as favourites.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/history-dark.png">
+  <img alt="The history, with filters for succeeded, failed, cancelled and pinned statements" src="docs/images/history-light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/statistics-dark.png">
+  <img alt="Queries with their fastest, average and slowest run, and the recent runs of one of them" src="docs/images/statistics-light.png">
+</picture>
+
+### Preferences
+
+`Ctrl+,` opens the settings: theme, start screen, editor font, row limit,
+timeout, auto-commit, warnings, and how values and `NULL` look. They are stored
+on the server, so every browser that logs in shares them.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png">
+  <img alt="The editor settings" src="docs/images/settings-light.png">
+</picture>
+
+## Keyboard shortcuts
+
+On a Mac, use `Cmd` instead of `Ctrl`. The full list is under **Settings**,
+**Shortcuts**.
+
+| Shortcut | What it does |
+|---|---|
+| `Ctrl+K` | Find any command |
+| `Ctrl+P` | Open a table by name |
+| `Ctrl+Enter` | Run the selection, or the statement at the cursor |
+| `Ctrl+Shift+Enter` | Run everything |
+| `Esc` | Stop the running statement |
+| `Ctrl+Shift+F` | Format |
+| `Ctrl+S` | Save the query |
+| `Ctrl+Space` | Ask for suggestions |
+| `Alt+E` | Explain |
+| `Alt+H` | Search the history |
+| `Alt+N`, `Alt+W` | New tab, close tab |
+| `Alt+B`, `Alt+J` | Show or hide the sidebar, the results |
+| `Alt+Up`, `Alt+Down` | Sort by the selected column |
+| `Ctrl+End` | Go to the last row |
+| `Shift+F10` | Open the menu of the selected object |
+| `Ctrl+,` | Settings |
+
+## Server settings
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -98,7 +209,7 @@ do not work.
 
 ## Your data
 
-Connections, open tabs, history and settings are in the `/data` volume. To back
+Connections, open tabs, history, saved queries and settings are in the `/data` volume. To back
 it up, stop Rustgres first so that the copy is complete:
 
 ```sh
@@ -116,6 +227,10 @@ docker run --rm -v rustgres:/data -v "$PWD":/backup alpine tar xzf /backup/rustg
 With Compose, the volume is named `rustgres_rustgres`, and the commands to stop
 and start are `docker compose stop` and `docker compose start`.
 
+**Before you upgrade from 0.1, make a backup.** The new version changes the
+stored data when it first starts, and the old version refuses to open it
+afterwards. Your connections, tabs, history and settings are kept.
+
 If you mount a folder instead of a volume, user 10001 must be able to write to
 it: `sudo chown 10001:10001 <folder>`.
 
@@ -131,8 +246,11 @@ it: `sudo chown 10001:10001 <folder>`.
   them, unless you supply `RUSTGRES_KEY` from somewhere else. If you lose the
   key, you have to enter the passwords again.
 - **History is not encrypted.** The last 1,000 statements of each connection are
-  stored as you wrote them, including any secrets in them. Open tabs are too.
-  "Clear history" in `Ctrl+K` deletes a connection's history.
+  stored, and pinned ones are kept for longer. Rustgres replaces the password in
+  `PASSWORD '…'` and in connection strings with stars first. It cannot recognise
+  other secrets, such as a key that you insert into a table. Open tabs and saved
+  queries are stored exactly as you wrote them. "Clear history" in `Ctrl+K`
+  deletes a connection's history.
 - **The read-only switch prevents accidents, not attacks.** SQL can turn it off.
   Connect as a database role that may only read if it matters.
 
@@ -170,11 +288,11 @@ Docker Desktop. CI fails when a limit is exceeded.
 
 | | Measured | Limit |
 |---|---|---|
-| Image, compressed | 3.4 MB | 20 MB |
-| Start until ready | 0.15 s | 1 s |
-| First page load, compressed | 164 KB | 250 KB |
+| Image, compressed | 4.1 MB | 20 MB |
+| Start until ready | 0.14 s | 1 s |
+| First page load, compressed | 278 KB | 300 KB |
 | Memory when idle | 3 MB | 30 MB |
-| Memory while reading 1,000,000 rows | 6 MB | 60 MB |
+| Memory while reading 1,000,000 rows | 7 MB | 60 MB |
 
 ## Development
 
@@ -195,7 +313,13 @@ npm run e2e
 cd .. && node scripts/budgets.mjs
 ```
 
-`server/` is the Rust server, and `web/` is the Svelte interface that it embeds.
+`node scripts/screenshots.mjs` draws the pictures on this page again from the
+made-up shop in `scripts/sample.sql`. `node scripts/icons.mjs` draws the icons
+from the logo. The colours, type and spacing are described in
+[docs/brand/DESIGN.md](docs/brand/DESIGN.md).
+
+`server/` is the Rust server, `web/` is the Svelte interface that it embeds, and
+`site/` is the website.
 
 To release a version, set it in `server/Cargo.toml`, run `cargo check` so that
 `Cargo.lock` follows, commit, and push a tag such as `v0.1.0`. If all checks

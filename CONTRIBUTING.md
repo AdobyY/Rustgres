@@ -18,10 +18,15 @@ are a good place to start.
 
 ## What fits
 
-Rustgres is a small, fast tool for one person working with Postgres. A change
-fits if most users would notice it, and if it keeps the tool small. These do not
-fit: other databases, user accounts and roles, telemetry, and anything the page
+Rustgres is a calm, small tool for one person working with PostgreSQL. A change
+fits if most users would notice it, if it keeps the tool small, and if the screen
+stays quiet: a feature that few people need every day belongs in a menu or in
+`Ctrl+K`, not on the toolbar. These do not fit: other databases, user accounts and roles, telemetry, and anything the page
 loads from another site.
+
+New screens use the colours, type and spacing in
+[docs/brand/DESIGN.md](docs/brand/DESIGN.md), work in both themes, and can be
+used with the keyboard alone.
 
 CI enforces limits on image size, startup, page size and memory. A change that
 needs a higher limit has to be worth it, so explain why.
