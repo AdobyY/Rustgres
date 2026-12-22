@@ -5,7 +5,7 @@ export type End = "all" | "more" | "discarded" | "firstPage";
 export type Cell = string | null | { short: string; bytes: number };
 
 export interface PgFail {
-  kind: "sql" | "connection" | "refused" | "rejected" | "expired";
+  kind: "sql" | "connection" | "refused" | "rejected" | "expired" | "cancelled";
   message: string;
   detail: string | null;
   hint: string | null;
@@ -22,10 +22,10 @@ export interface Column {
 export type StreamEvent =
   | { type: "table"; editable: boolean; reason: string | null; meta: TableMeta }
   | { type: "statement"; index: number; start: number; end: number; sql: string; ddl: boolean }
-  | { type: "columns"; index: number; resultId?: number; columns: Column[] }
+  | { type: "columns"; index: number; resultId?: number; limit?: number; columns: Column[] }
   | { type: "done"; index: number; rows: number; ms: number; end: End; open: boolean }
   | { type: "notice"; severity: string; message: string }
-  | { type: "failed"; index: number; error: PgFail }
+  | { type: "failed"; index: number; error: PgFail; ms: number }
   | { type: "tx"; state: Tx };
 
 /** An array is a row. */
@@ -43,6 +43,8 @@ export interface ConnectionFields {
   caCert: string | null;
   readOnly: boolean;
   color: string | null;
+  /** The schema that names without one refer to. `null` leaves it to the database. */
+  defaultSchema: string | null;
 }
 
 export interface Connection extends Omit<ConnectionFields, "password"> {

@@ -3,8 +3,10 @@
   import { api, type Cell } from "../lib/api";
   import { app, report } from "../lib/app.svelte";
   import { PAGE } from "../lib/grid/pages";
-  import { isScaled, ROW_HEIGHT, rowAt, scrollFor, trackHeight } from "../lib/grid/scroll";
-  import { cellText, copyText, isNumeric, toTsv } from "../lib/grid/text";
+  import { COMPACT_HEIGHT, isScaled, ROW_HEIGHT, rowAt, scrollFor, trackHeight } from "../lib/grid/scroll";
+  import { copyText, displayText, isNumeric, toTsv } from "../lib/grid/text";
+  import { openMenu, type MenuEntry } from "../lib/menu.svelte";
+  import { preferences } from "../lib/preferences.svelte";
   import type { Table } from "../lib/table.svelte";
   import type { Result, Tab } from "../lib/tabs.svelte";
   import CellEditor, { mixedLineEndings } from "./CellEditor.svelte";
@@ -18,9 +20,9 @@
   }
   let { tab, result, table }: Props = $props();
 
-  const HEAD = 30;
-  const GUTTER = 64;
-  const CHAR = 7.9;
+  const HEAD = 32;
+  const GUTTER = 60;
+  const CHAR = 7.3;
   const OVERSCAN = 4;
   const uid = $props.id();
 
@@ -48,10 +50,15 @@
   /** Until the end is known, one more page leaves room to scroll on. */
   const tracked = $derived(result.total === undefined && result.canPage ? total + PAGE : total);
   const viewport = $derived(Math.max(0, height - HEAD));
-  const scaled = $derived(isScaled(tracked));
+  const rowHeight = $derived(preferences.density === "compact" ? COMPACT_HEIGHT : ROW_HEIGHT);
+  const scaled = $derived(isScaled(tracked, rowHeight));
+  const show = (row: Cell, column: number) => displayText(row, result.columns[column]!.typeName, preferences);
 
   // svelte-ignore state_referenced_locally
-  let widths = $state(result.place?.widths ?? measure());
+  let measured = result.widths.length ? Infinity : result.rows.length;
+  // svelte-ignore state_referenced_locally
+  if (!result.widths.length) result.widths = measure();
+  const widths = $derived(result.widths);
   const lefts = $derived.by(() => {
     let left = GUTTER;
     const edges = widths.map((w) => (left += w) - w);
@@ -61,30 +68,40 @@
   function measure() {
     return result.columns.map((column, i) => {
       let longest = column.name.length + column.typeName.length + 1;
-      for (const row of result.rows.slice(0, 100)) longest = Math.max(longest, cellText(row[i]!).length, 4);
-      return Math.round(Math.min(400, longest * CHAR + 20));
+      for (const row of result.rows.slice(0, 100)) longest = Math.max(longest, show(row[i]!, i).length, 4);
+      return Math.round(Math.min(400, longest * CHAR + 30));
     });
   }
 
-  // svelte-ignore state_referenced_locally
-  let measured = result.place ? Infinity : result.rows.length;
   $effect(() => {
     // Column widths follow the first 100 rows as they arrive, then stay put.
     if (measured >= 100 || result.rows.length <= measured) return;
     measured = result.rows.length;
-    widths = untrack(measure);
+    result.widths = untrack(measure);
   });
 
   const range = (from: number, to: number) => Array.from({ length: Math.max(0, to - from) }, (_, i) => from + i);
   const visibleRows = $derived(
-    range(Math.max(0, Math.floor(first) - OVERSCAN), Math.min(tracked, Math.ceil(first + viewport / ROW_HEIGHT) + OVERSCAN)),
+    range(Math.max(0, Math.floor(first) - OVERSCAN), Math.min(tracked, Math.ceil(first + viewport / rowHeight) + OVERSCAN)),
   );
   const visibleColumns = $derived(
     range(0, widths.length).filter((i) => lefts[i + 1]! > scrollLeft && lefts[i]! < scrollLeft + width + 100),
   );
 
   /** Where the track is scrolled to, given `first`. */
-  const top = $derived(scrollFor(first, viewport, tracked));
+  const top = $derived(scrollFor(first, viewport, tracked, rowHeight));
+
+  // The page number outside follows the rows in view.
+  $effect(() => {
+    result.top = Math.max(0, first - lead);
+    result.shown = viewport / rowHeight;
+  });
+
+  // Rows of another height move everything.
+  $effect(() => {
+    void rowHeight;
+    untrack(() => scrollTo(first));
+  });
 
   $effect(() => {
     if (visibleRows.length && result.canPage) {
@@ -98,11 +115,11 @@
     scrollLeft = box.scrollLeft;
     if (Math.abs(box.scrollTop - expected) < 1.5) return;
     expected = NaN;
-    first = rowAt(box.scrollTop, viewport, tracked);
+    first = rowAt(box.scrollTop, viewport, tracked, rowHeight);
   }
 
   function scrollTo(row: number) {
-    first = Math.min(Math.max(0, row), Math.max(0, tracked - viewport / ROW_HEIGHT));
+    first = Math.min(Math.max(0, row), Math.max(0, tracked - viewport / rowHeight));
     // The track may have just grown, so wait for it.
     return tick().then(() => {
       box.scrollTop = top;
@@ -114,13 +131,15 @@
   function wheel(event: WheelEvent) {
     if (!scaled || event.ctrlKey || event.shiftKey || !event.deltaY) return;
     event.preventDefault();
-    const pixels = event.deltaMode === 1 ? event.deltaY * ROW_HEIGHT : event.deltaMode === 2 ? event.deltaY * viewport : event.deltaY;
-    scrollTo(first + pixels / ROW_HEIGHT);
+    const pixels = event.deltaMode === 1 ? event.deltaY * rowHeight : event.deltaMode === 2 ? event.deltaY * viewport : event.deltaY;
+    scrollTo(first + pixels / rowHeight);
   }
 
   onMount(() => {
     box.addEventListener("wheel", wheel, { passive: false });
-    result.grid = { goToEnd: () => goToEnd(), addRow, undo,
+    result.grid = { goToEnd: () => goToEnd(), addRow, undo, goTo: (row) => report(goTo(row)),
+      copyRow: () => report(copy({ rows: true })),
+      focus: () => box.focus(),
       deleteRows: () => report(deleteRows()),
       setNull: () => report(setNull()),
       copy: () => report(copy()),
@@ -130,9 +149,20 @@
     if (result.place) void scrollTo(first);
     return () => {
       result.grid = undefined;
-      result.place = { first, cursor: { ...cursor }, widths: [...widths] };
+      result.place = { first, cursor: { ...cursor } };
     };
   });
+
+  /** Puts a row at the top, loading it first when it is further than any so far. */
+  async function goTo(row: number) {
+    if (result.canPage && result.total === undefined && row >= result.known) {
+      await result.pages.fetch(row, row);
+      if (row >= result.known) await result.count(tab);
+    }
+    const target = Math.min(row, Math.max(0, total - 1));
+    await scrollTo(target);
+    move(target, cursor.column, false);
+  }
 
   async function goToEnd(column = cursor.column) {
     await result.settled;
@@ -146,7 +176,7 @@
     column = Math.max(0, Math.min(result.columns.length - 1, column));
     cursor = { row, column };
     if (!extend) anchor = { row, column };
-    const shown = viewport / ROW_HEIGHT;
+    const shown = viewport / rowHeight;
     if (row < first) scrollTo(row);
     else if (row + 1 > first + shown) scrollTo(row + 1 - shown);
     const left = lefts[column] ?? 0;
@@ -159,11 +189,15 @@
     if (event.target !== box || !total) return;
     const { row, column } = cursor;
     const control = event.ctrlKey || event.metaKey;
-    const page = Math.max(1, Math.floor(viewport / ROW_HEIGHT) - 1);
+    const page = Math.max(1, Math.floor(viewport / rowHeight) - 1);
     const extend = event.shiftKey;
     const key = event.key;
     if (editable && change(event)) return event.preventDefault();
-    if (table && event.altKey && (key === "ArrowUp" || key === "ArrowDown")) {
+    if (key === "ContextMenu" || (key === "F10" && event.shiftKey)) {
+      event.preventDefault();
+      return cellMenu(document.getElementById(`${uid}-${row}-${column}`) ?? box);
+    }
+    if (event.altKey && (key === "ArrowUp" || key === "ArrowDown")) {
       event.preventDefault();
       return sortBy(column, key === "ArrowDown");
     }
@@ -197,11 +231,24 @@
     return true;
   }
 
+  /** The direction a query's result is sorted in by this column. */
+  const sorted = (column: number) =>
+    table
+      ? table.sort?.column === result.columns[column]!.name ? table.sort : undefined
+      : result.refinement.sort.find((sort) => sort.column === column);
+
   function sortBy(column: number, descending?: boolean) {
+    if (!table) {
+      const now = sorted(column);
+      const next = descending ?? !!now;
+      // The third click, or the same direction again, goes back to the query's own order.
+      const off = now && (descending === undefined ? now.descending : now.descending === descending);
+      return report(tab.refine(result, { ...result.refinement, sort: off ? [] : [{ column, descending: next }] }));
+    }
     const name = result.columns[column]!.name;
-    const same = table!.sort?.column === name && table!.sort.descending === descending;
-    if (descending === undefined) report(table!.nextSort(name));
-    else report(table!.reload({ sort: same ? null : { column: name, descending } }));
+    const same = table.sort?.column === name && table.sort.descending === descending;
+    if (descending === undefined) report(table.nextSort(name));
+    else report(table.reload({ sort: same ? null : { column: name, descending } }));
   }
 
   /** Whether this column may be written. Says so when it may not. */
@@ -331,9 +378,11 @@
     opened = { column: column.name, typeName: column.typeName, ...(await fullValue(cursor.row, cursor.column)) };
   }
 
-  async function copy() {
-    const { top, bottom, left, right } = selection;
-    if (top === bottom && left === right) {
+  async function copy({ rows: whole = false, headers = false } = {}) {
+    if (!total) return;
+    const { top, bottom } = selection;
+    const [left, right] = whole ? [0, result.columns.length - 1] : [selection.left, selection.right];
+    if (top === bottom && left === right && !headers) {
       const { value, incomplete } = await fullValue(top, left);
       if (incomplete) app.notice = "Only the start of this value was available to copy.";
       return copyText(value ?? "");
@@ -351,7 +400,58 @@
     if (rows.flat().some((cell) => cell !== null && typeof cell === "object")) {
       app.notice = "Long values were copied only in part. Copy them one at a time, or export the result.";
     }
+    if (headers) rows.unshift(range(left, right + 1).map((column) => result.columns[column]!.name));
     await copyText(toTsv(rows));
+  }
+
+  function cellMenu(at: { x: number; y: number } | Element) {
+    const { row, column } = cursor;
+    const info = result.columns[column];
+    if (!info || !total) return;
+    const cell = stored(row, column);
+    const many = selection.top !== selection.bottom || selection.left !== selection.right;
+    const entries: MenuEntry[] = [
+      { label: many ? "Copy cells" : "Copy cell", icon: "copy", shortcut: "Ctrl+C", run: () => report(copy()) },
+      { label: selection.top === selection.bottom ? "Copy row" : "Copy rows", icon: "rows", run: () => report(copy({ rows: true })) },
+      { label: selection.top === selection.bottom ? "Copy row with headers" : "Copy rows with headers", run: () => report(copy({ rows: true, headers: true })) },
+      { label: "View value", icon: "open", shortcut: "Space", run: () => report(open()) },
+      null,
+      { label: "Sort ascending", shortcut: "Alt+Up", run: () => sortBy(column, false) },
+      { label: "Sort descending", shortcut: "Alt+Down", run: () => sortBy(column, true) },
+    ];
+    if (!table && (cell === null || typeof cell === "string")) {
+      const filter = { column, op: cell === null ? ("isNull" as const) : ("equals" as const), value: cell };
+      const { filters } = result.refinement;
+      entries.push({
+        label: "Filter by this value", icon: "filter",
+        run: () => report(tab.refine(result, { ...result.refinement, filters: [...filters, filter] })),
+      });
+    }
+    if (editable) {
+      entries.push(
+        null,
+        { label: "Edit value", icon: "edit", shortcut: "F2", run: () => report(edit()) },
+        { label: "Set NULL", icon: "ban", run: () => report(setNull()) },
+        { label: "Delete row", icon: "trash", danger: true, run: () => report(deleteRows()) },
+      );
+    }
+    openMenu(at, info.name, entries, info.typeName);
+  }
+
+  function rightClick(event: MouseEvent, row: number, column: number) {
+    if (row >= total) return;
+    event.preventDefault();
+    box.focus();
+    if (!isSelected(row, column)) move(row, column, false);
+    cellMenu({ x: event.clientX, y: event.clientY });
+  }
+
+  /** Selects a whole row, or all from the cursor to it with Shift. */
+  function pressRow(event: PointerEvent, row: number) {
+    if (event.button !== 0 || row >= total) return;
+    box.focus();
+    cursor = { row, column: 0 };
+    anchor = { row: event.shiftKey ? anchor.row : row, column: result.columns.length - 1 };
   }
 
   function press(event: PointerEvent, row: number, column: number) {
@@ -367,7 +467,7 @@
     const handle = event.currentTarget as HTMLElement;
     const start = event.clientX - widths[column]!;
     handle.setPointerCapture(event.pointerId);
-    handle.onpointermove = (e) => (widths[column] = Math.max(40, e.clientX - start));
+    handle.onpointermove = (e) => (result.widths[column] = Math.max(40, e.clientX - start));
     handle.onpointerup = () => (handle.onpointermove = handle.onpointerup = null);
   }
 
@@ -390,6 +490,7 @@
     bind:clientHeight={height}
     bind:clientWidth={width}
     class="grid"
+    style:--row="{rowHeight}px"
     role="grid"
     tabindex="0"
     aria-label="Rows"
@@ -409,23 +510,21 @@
           class={["cell", { right: isNumeric(result.columns[i]!.typeName) }]}
           role="columnheader"
           aria-colindex={i + 2}
-          aria-sort={table?.sort?.column === result.columns[i]!.name
-            ? table.sort.descending ? "descending" : "ascending"
-            : undefined}
-          onclick={() => table && sortBy(i)}
+          aria-sort={sorted(i) ? (sorted(i)!.descending ? "descending" : "ascending") : undefined}
+          onclick={() => sortBy(i)}
           style:left="{lefts[i]}px"
           style:width="{widths[i]}px"
-          title="{result.columns[i]!.name} ({result.columns[i]!.typeName}){table ? ". Click to sort, or press Alt+Up or Alt+Down." : ""}"
+          title="{result.columns[i]!.name} ({result.columns[i]!.typeName}).{" "}Click to sort, or press Alt+Up or Alt+Down."
         >
           <span class="name">{result.columns[i]!.name}</span>
-          {#if table?.sort?.column === result.columns[i]!.name}<span aria-hidden="true">{table.sort.descending ? "↓" : "↑"}</span>{/if}
           <span class="type">{result.columns[i]!.typeName}</span>
+          {#if sorted(i)}<span class="arrow" aria-hidden="true">{sorted(i)!.descending ? "↓" : "↑"}</span>{/if}
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
           <span class="resize" aria-hidden="true" onclick={(event) => event.stopPropagation()} onpointerdown={(event) => resize(event, i)}></span>
         </span>
       {/each}
     </div>
-    <div class="track" style:height="{trackHeight(tracked)}px" style:width="{lefts.at(-1)}px">
+    <div class="track" style:height="{trackHeight(tracked, rowHeight)}px" style:width="{lefts.at(-1)}px">
       {#each visibleRows as r (r)}
         {@render line(r)}
       {/each}
@@ -434,13 +533,17 @@
           <CellEditor
             {...editing}
             left={lefts[cursor.column]!}
-            top={top + (cursor.row - first) * ROW_HEIGHT}
+            top={top + (cursor.row - first) * rowHeight}
+            height={rowHeight}
             width={widths[cursor.column]!}
             done={edited}
           />
         {/key}
       {/if}
     </div>
+    {#if !total && result.end && !lead}
+      <p class="none muted">{table ? "No rows to show." : "The query returned no rows."}</p>
+    {/if}
   </div>
 </div>
 
@@ -451,10 +554,12 @@
     class={["row", state, { odd: r % 2, failed: table?.isFailed(result, r) }]}
     role="row"
     aria-rowindex={r + 2}
-    style:top="{top + (r - first) * ROW_HEIGHT}px"
+    style:top="{top + (r - first) * rowHeight}px"
     style:width="{lefts.at(-1)}px"
   >
-    <span class="number" role="rowheader">{state ? { added: "new", changed: "edited", removed: "deleted" }[state] : r < total ? (r - lead + 1).toLocaleString("en") : ""}</span>
+    <!-- Shift with the arrow keys selects as well. -->
+    <!-- svelte-ignore a11y_interactive_supports_focus -->
+    <span class="number" role="rowheader" onpointerdown={(event) => pressRow(event, r)}>{state ? { added: "new", changed: "edited", removed: "deleted" }[state] : r < total ? (r - lead + 1).toLocaleString("en") : ""}</span>
     {#each visibleColumns as i (i)}
       {@render value(r, i, (void result.version, stored(r, i)), table?.value(result, r, i))}
     {/each}
@@ -483,7 +588,8 @@
     style:width="{widths[i]}px"
     onpointerdown={(event) => press(event, r, i)}
     onpointerenter={(event) => event.buttons === 1 && move(r, i, true)}
-    ondblclick={() => report(editable ? edit() : open())}>{cell === null ? "NULL" : cell === undefined ? (r < lead ? "default" : "") : cellText(cell).slice(0, 300)}</span
+    oncontextmenu={(event) => rightClick(event, r, i)}
+    ondblclick={() => report(editable ? edit() : open())}>{cell === undefined ? (r < lead ? "default" : "") : show(cell, i).slice(0, 300)}</span
   >
 {/snippet}
 
@@ -491,17 +597,19 @@
 
 <style>
   .wrap { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; min-height: 0; }
-  .banner { display: flex; align-items: center; gap: 12px; padding: 6px 16px; border-bottom: 1px solid var(--border); background: var(--raised); }
-  .grid { grid-row: 2; position: relative; overflow: auto; font: 13px/28px var(--mono); overflow-anchor: none; user-select: none; }
+  .banner { display: flex; align-items: center; gap: 12px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--clay-soft); color: var(--on-clay-soft); }
+  .banner button { color: var(--text); }
+  .grid { grid-row: 2; position: relative; overflow: auto; background: var(--bg); font: 12px/var(--row) var(--mono); font-variant-numeric: tabular-nums; overflow-anchor: none; user-select: none; }
   /* The active cell shows the focus. */
   .grid:has(.active):focus-visible { outline: none; }
   .grid:focus-visible { outline-offset: -2px; }
-  .head { position: sticky; top: 0; z-index: 2; height: 30px; min-width: 100%; border-bottom: 1px solid var(--border); background: var(--surface); line-height: 30px; }
+  .head { position: sticky; top: 0; z-index: 2; height: 32px; min-width: 100%; border-bottom: 1px solid var(--border); background: var(--surface); line-height: 32px; }
   .track { position: relative; }
-  .row { position: absolute; left: 0; height: 28px; contain: layout style; }
-  .row.odd { background: color-mix(in srgb, var(--surface) 50%, transparent); }
-  .number { position: sticky; left: 0; z-index: 1; display: inline-block; width: 64px; height: 100%; padding-right: 8px; border-right: 1px solid var(--border); background: var(--surface); color: var(--muted); font-size: 12px; text-align: right; vertical-align: top; }
-  .cell { position: absolute; top: 0; height: 100%; padding: 0 8px; overflow: hidden; border-right: 1px solid color-mix(in srgb, var(--border) 45%, transparent); text-overflow: ellipsis; white-space: nowrap; }
+  .row { position: absolute; left: 0; min-width: 100%; height: var(--row); border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); contain: layout style; }
+  .row:hover { background: var(--surface); }
+  .number { position: sticky; left: 0; z-index: 1; display: inline-block; width: 60px; height: 100%; padding-right: 10px; border-right: 1px solid var(--border); background: var(--surface); color: var(--muted); font-size: 11px; text-align: right; vertical-align: top; }
+  .row .number { cursor: default; }
+  .cell { position: absolute; top: 0; height: 100%; padding: 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .right { text-align: right; }
   .default { color: var(--muted); }
   .added { background: var(--added); }
@@ -509,15 +617,18 @@
   .removed { background: var(--removed) !important; }
   .removed .cell { text-decoration: line-through; }
   .failed { outline: 2px solid var(--danger); outline-offset: -2px; }
-  [role="columnheader"][aria-colindex] { user-select: none; }
   .null { color: var(--muted); font-style: italic; }
-  .loading::before { content: ""; display: inline-block; width: 60%; height: 8px; border-radius: 4px; background: var(--raised); }
+  .loading::before { content: ""; display: inline-block; width: 60%; height: 7px; border-radius: 4px; background: var(--raised); }
   .selected { background: var(--selected); }
-  .active { outline: 1px solid var(--field); outline-offset: -1px; }
+  .selected.null, .selected.default { color: var(--on-selected); }
+  .active { outline: 1px solid var(--field); outline-offset: -1px; border-radius: 2px; }
   .grid:focus .active { outline: 2px solid var(--accent); outline-offset: -2px; }
-  .head .cell { font-family: var(--sans); }
+  .head .cell { border-right: 1px solid var(--border); font-family: var(--sans); cursor: pointer; }
+  .head .cell:hover { background: var(--raised); }
   .name { font-weight: 600; }
-  .type { margin-left: 4px; color: var(--muted); font-size: 12px; }
+  .type { margin-left: 5px; color: var(--muted); font-size: 11px; }
+  .arrow { margin-left: 4px; color: var(--accent); font-weight: 600; }
   .resize { position: absolute; top: 0; right: 0; width: 7px; height: 100%; cursor: col-resize; touch-action: none; }
   .resize:hover { background: var(--field); }
+  .none { position: sticky; left: 0; padding: 20px; font: 13px/1.5 var(--sans); }
 </style>

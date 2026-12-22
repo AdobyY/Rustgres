@@ -1,11 +1,14 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { report } from "../lib/app.svelte";
+  import { app, report } from "../lib/app.svelte";
   import type { Table } from "../lib/table.svelte";
   import type { Tab } from "../lib/tabs.svelte";
   import Details from "./Details.svelte";
   import Failure from "./Failure.svelte";
   import Grid from "./Grid.svelte";
+  import Icon from "./Icon.svelte";
+  import Pager from "./Pager.svelte";
+  import ResultActions from "./ResultActions.svelte";
   import Review from "./Review.svelte";
 
   let { tab, table }: { tab: Tab; table: Table } = $props();
@@ -18,6 +21,14 @@
   });
 
   const tool = $derived(tab.shown?.grid);
+
+  // "Edit data" waits for the rows, which say whether they can be edited.
+  $effect(() => {
+    if (!table.wantsEditing || !tool || tab.running) return;
+    table.wantsEditing = false;
+    if (!table.editable) app.notice = table.reason ?? "These rows cannot be edited.";
+    tool.focus();
+  });
 </script>
 
 <div class="table">
@@ -42,9 +53,9 @@
         />
       </form>
       {#if table.editable}
-        <button onclick={() => tool?.addRow()}>Add row</button>
-        <button onclick={() => tool?.deleteRows()}>Delete row</button>
-        <button onclick={() => tool?.setNull()}>Set NULL</button>
+        <button class="quiet" onclick={() => tool?.addRow()}><Icon name="plus" />Add row</button>
+        <button class="quiet" onclick={() => tool?.deleteRows()}><Icon name="trash" />Delete row</button>
+        <button class="quiet" onclick={() => tool?.setNull()}><Icon name="ban" />Set NULL</button>
         {#if table.count}
           <button onclick={() => tool?.undo()}>Undo change</button>
           <button class="primary" onclick={() => report(table.preview())}>Review {table.countText}</button>
@@ -52,6 +63,7 @@
       {:else if table.reason}
         <span class="muted reason">{table.reason}</span>
       {/if}
+      {#if tab.shown && !tab.failure}<ResultActions {tab} result={tab.shown} />{/if}
     {/if}
   </div>
   <div class="body">
@@ -62,7 +74,10 @@
     {:else if tab.failure}
       <div class="message"><Failure {tab} text={tab.failure.text} error={tab.failure.error} /></div>
     {:else if tab.shown}
-      {#key tab.shown}<Grid {tab} result={tab.shown} {table} />{/key}
+      <div class="rows">
+        {#key tab.shown}<Grid {tab} result={tab.shown} {table} />{/key}
+        <Pager result={tab.shown} />
+      </div>
     {:else}
       <p class="message muted">Loading…</p>
     {/if}
@@ -71,15 +86,17 @@
 
 <style>
   .table { display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; }
-  .bar { display: flex; align-items: center; gap: 6px; min-width: 0; height: 40px; padding-right: 8px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
+  .bar { display: flex; align-items: center; gap: 6px; min-width: 0; height: 44px; padding: 0 8px 0 4px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
   [role="tablist"] { display: flex; align-self: stretch; }
-  [role="tab"] { height: 100%; border: 0; border-radius: 0; color: var(--muted); }
+  [role="tab"] { height: 100%; border: 0; border-radius: 0; background: transparent; color: var(--muted); }
   [role="tab"][aria-selected="true"] { color: var(--text); box-shadow: inset 0 -2px var(--accent); }
   [role="tab"]:focus-visible { outline-offset: -2px; }
   form { flex: 1; min-width: 160px; }
-  .bar button, input { min-height: 28px; }
-  input { font: 13px var(--mono) !important; }
-  .reason { font-size: 13px; }
+  .bar > button { flex: none; padding: 0 10px; }
+  .bar > button :global(svg) { width: 14px; }
+  input { font: 12px var(--mono) !important; }
+  .rows { display: grid; grid-template-rows: minmax(0, 1fr) auto; height: 100%; min-width: 0; }
+  .reason { font-size: 12px; }
   .body { min-width: 0; min-height: 0; }
   .message { padding: 12px 16px; }
 </style>

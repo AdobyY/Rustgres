@@ -1,8 +1,12 @@
-import { api } from "./api";
-import { app, ask, currentConnection, logOut, nextTheme, refreshConnections, report, selectConnection } from "./app.svelte";
+import { api, type Connection } from "./api";
+import {
+  app, ask, currentConnection, logOut, nextTheme, refreshConnections, report, selectConnection,
+} from "./app.svelte";
 import { catalog } from "./catalog.svelte";
-import { toggleTree } from "./layout.svelte";
-import { currentStatement, run, runAll } from "./run";
+import { history } from "./history.svelte";
+import { showSidebar, toggleResults, toggleTree } from "./layout.svelte";
+import { currentStatement, format, run, runAll } from "./run.svelte";
+import { saved } from "./saved.svelte";
 import { tabs } from "./tabs.svelte";
 
 export interface Command {
@@ -17,13 +21,13 @@ export interface Command {
 }
 
 const always = () => true;
-const query = () => (tabs.active?.object ? undefined : tabs.active);
+const query = () => (tabs.active?.isEditor ? tabs.active : undefined);
 const table = () => (tabs.active?.table?.view === "data" ? tabs.active.table : undefined);
 const grid = () => (tabs.active?.pane === "result" ? tabs.active.shown?.grid : undefined);
 const editing = () => (table()?.editable ? grid() : undefined);
 const idle = () => !!query() && !tabs.active!.running;
 
-function explain(analyze: boolean) {
+export function explain(analyze: boolean) {
   const tab = query();
   if (!tab) return;
   report(
@@ -33,23 +37,11 @@ function explain(analyze: boolean) {
   );
 }
 
-async function clearHistory() {
-  const connection = currentConnection();
-  if (!connection) return;
-  const sure = await ask({
-    title: "Clear the history?",
-    text: `This deletes every statement kept for ${connection.name}. It cannot be undone.`,
-    confirm: "Clear history",
-  });
-  if (sure) await api("DELETE", `/history?${new URLSearchParams({ connectionId: connection.id })}`);
-}
-
-async function deleteConnection() {
-  const connection = currentConnection();
+export async function deleteConnection(connection: Connection | undefined = currentConnection()) {
   if (!connection) return;
   const sure = await ask({
     title: `Delete ${connection.name}?`,
-    text: "This deletes the saved connection with its query tabs and history. The database itself is not touched.",
+    text: "This deletes the saved connection with its query tabs and history. Saved queries stay, and the database itself is not touched.",
     confirm: "Delete connection",
   });
   if (!sure) return;
@@ -66,14 +58,22 @@ const COMMANDS: Command[] = [
   { id: "run", title: "Run statement or selection", shortcut: "Ctrl+Enter", within: "editor", enabled: idle, run: () => run(query()!) },
   { id: "run-all", title: "Run everything", shortcut: "Ctrl+Shift+Enter", within: "editor", enabled: idle, run: () => runAll(query()!) },
   {
-    id: "cancel", title: "Cancel", shortcut: "Esc", within: "editor",
+    id: "cancel", title: "Stop", shortcut: "Esc", within: "editor",
     enabled: () => !!(tabs.active?.running || tabs.active?.exporting || tabs.active?.loading), run: () => report(tabs.active!.cancel()),
   },
+  { id: "format", title: "Format SQL", shortcut: "Ctrl+Shift+F", enabled: () => !!query(), run: () => report(format(query()!)) },
+  { id: "save-query", title: "Save query…", shortcut: "Ctrl+S", enabled: () => !!query()?.sql.trim(), run: () => report(saved.saveTab(query()!)) },
   { id: "new-tab", title: "New tab", shortcut: "Alt+N", enabled: () => !!app.connectionId, run: () => tabs.open() },
   { id: "close-tab", title: "Close tab", shortcut: "Alt+W", enabled: () => !!tabs.active, run: () => report(tabs.close(tabs.active!)) },
   { id: "reopen-tab", title: "Reopen closed tab", enabled: () => tabs.canReopen, run: () => tabs.reopen() },
   { id: "open-table", title: "Open table…", shortcut: "Ctrl+P", enabled: () => !!app.connectionId, run: () => (app.palette = "tables") },
   { id: "history", title: "History…", shortcut: "Alt+H", enabled: () => !!app.connectionId, run: () => (app.palette = "history") },
+  { id: "history-tab", title: "Open the full history", enabled: () => !!app.connectionId, run: () => tabs.openView({ kind: "history" }) },
+  { id: "statistics", title: "Query statistics", enabled: () => !!app.connectionId, run: () => tabs.openView({ kind: "statistics" }) },
+  {
+    id: "diagram", title: "Diagram of the default schema", enabled: () => !!app.connectionId,
+    run: () => tabs.openView({ kind: "diagram", schema: currentConnection()?.defaultSchema || "public" }),
+  },
   { id: "explain", title: "Explain", shortcut: "Alt+E", enabled: idle, run: () => explain(false) },
   { id: "analyze", title: "Explain analyze", shortcut: "Alt+Shift+E", enabled: idle, run: () => explain(true) },
   { id: "commit", title: "Commit", enabled: () => tabs.active?.tx === "open" && !tabs.active.running, run: () => report(tabs.active!.run("commit")) },
@@ -81,6 +81,7 @@ const COMMANDS: Command[] = [
   { id: "export-csv", title: "Export CSV", enabled: () => !!grid() && !tabs.active!.running, run: () => report(tabs.active!.export("csv")) },
   { id: "export-json", title: "Export JSON", enabled: () => !!grid() && !tabs.active!.running, run: () => report(tabs.active!.export("json")) },
   { id: "copy", title: "Copy selected cells", shortcut: "Ctrl+C", within: "grid", enabled: () => !!grid(), run: () => grid()!.copy() },
+  { id: "copy-row", title: "Copy selected rows", enabled: () => !!grid(), run: () => grid()!.copyRow() },
   { id: "view", title: "View value", shortcut: "Space", within: "grid", enabled: () => !!grid(), run: () => grid()!.view() },
   { id: "end", title: "Go to last row", shortcut: "Ctrl+End", within: "grid", enabled: () => !!grid(), run: () => report(grid()!.goToEnd()) },
   { id: "add-row", title: "Add row", enabled: () => !!editing(), run: () => editing()!.addRow() },
@@ -88,19 +89,27 @@ const COMMANDS: Command[] = [
   { id: "set-null", title: "Set NULL", shortcut: "Ctrl+Backspace", within: "grid", enabled: () => !!editing(), run: () => editing()!.setNull() },
   { id: "undo", title: "Undo change", shortcut: "Ctrl+Z", within: "grid", enabled: () => !!editing() && !!table()!.count, run: () => editing()!.undo() },
   { id: "review", title: "Review changes", enabled: () => !!editing() && !!table()!.count, run: () => report(table()!.preview()) },
-  { id: "sort-up", title: "Sort column ascending", shortcut: "Alt+Up", within: "grid", enabled: () => !!table() && !!grid(), run: () => grid()!.sort(false) },
-  { id: "sort-down", title: "Sort column descending", shortcut: "Alt+Down", within: "grid", enabled: () => !!table() && !!grid(), run: () => grid()!.sort(true) },
+  { id: "sort-up", title: "Sort column ascending", shortcut: "Alt+Up", within: "grid", enabled: () => !!grid(), run: () => grid()!.sort(false) },
+  { id: "sort-down", title: "Sort column descending", shortcut: "Alt+Down", within: "grid", enabled: () => !!grid(), run: () => grid()!.sort(true) },
   { id: "reload", title: "Reload rows", enabled: () => !!table(), run: () => report(table()!.reload()) },
-  { id: "refresh", title: "Refresh schema", enabled: () => !!app.connectionId, run: () => void catalog.refresh() },
-  { id: "tree", title: "Show or hide schema tree", shortcut: "Alt+B", enabled: () => !app.form, run: toggleTree },
-  { id: "clear-history", title: "Clear history", enabled: () => !!app.connectionId, run: () => report(clearHistory()) },
+  { id: "refresh", title: "Refresh all schemas", enabled: () => !!app.connectionId, run: () => void catalog.refresh() },
+  { id: "tree", title: "Show or hide the sidebar", shortcut: "Alt+B", enabled: () => !app.form, run: toggleTree },
+  { id: "results", title: "Show or hide results", shortcut: "Alt+J", enabled: () => !!query(), run: toggleResults },
+  { id: "explorer", title: "Show the explorer", enabled: () => !app.form, run: () => showSidebar("explorer") },
+  { id: "saved", title: "Show saved queries", enabled: () => !app.form, run: () => showSidebar("saved") },
+  { id: "clear-history", title: "Clear history", enabled: () => !!app.connectionId, run: () => report(history.clear()) },
+  { id: "settings", title: "Settings", shortcut: "Ctrl+,", enabled: always, run: () => (app.settings = "general") },
   { id: "theme", title: "Change theme", enabled: always, run: nextTheme },
+  { id: "connections", title: "Manage connections", enabled: always, run: () => (app.form = "choose") },
   { id: "add-connection", title: "Add connection", enabled: always, run: () => (app.form = "new") },
   { id: "edit-connection", title: "Edit connection", enabled: () => !!currentConnection() && app.connectionId !== "env", run: () => (app.form = currentConnection()!) },
   { id: "delete-connection", title: "Delete connection", enabled: () => !!currentConnection() && app.connectionId !== "env", run: () => report(deleteConnection()) },
   { id: "palette", title: "Search commands", shortcut: "Ctrl+K", enabled: always, run: () => (app.palette = "commands") },
   { id: "log-out", title: "Log out", enabled: always, run: () => report(leave()) },
 ];
+
+/** The shortcuts, for the list in Settings. */
+export const shortcuts = () => COMMANDS.filter((command) => command.shortcut);
 
 export function commands(): Command[] {
   const others = app.connections.filter((c) => c.id !== app.connectionId);
@@ -124,7 +133,7 @@ export const shortcutText = (shortcut: string) =>
 
 /** Runs the command for a key that works anywhere on the page. */
 export function handleShortcut(event: KeyboardEvent) {
-  if (app.question || !app.loggedIn) return;
+  if (app.question || app.settings || saved.draft || !app.loggedIn) return;
   const control = event.ctrlKey || event.metaKey;
   if (control === event.altKey) return;
   // With Alt, some layouts and systems type another character, so go by the key itself.

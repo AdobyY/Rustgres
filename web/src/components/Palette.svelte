@@ -1,5 +1,7 @@
 <script lang="ts">
   import { api, errorText } from "../lib/api";
+  import { history as past } from "../lib/history.svelte";
+  import { duration, rowCount, when } from "../lib/time";
   import { app } from "../lib/app.svelte";
   import type { CatalogObject } from "../lib/catalog.svelte";
   import { commands, shortcutText } from "../lib/commands";
@@ -73,12 +75,11 @@
   });
 
   async function history(text: string): Promise<Item[]> {
-    const query = new URLSearchParams({ connectionId: app.connectionId!, q: text });
-    const found = await api<{ id: number; sql: string; ms: number | null; error: string | null; at: number }[]>("GET", `/history?${query}`);
-    return found.map(({ id, sql, ms, error, at }) => ({
+    const found = await past.load({ connectionId: app.connectionId, q: text });
+    return found.map(({ id, sql, ms, rows, rowsPartial, error, at }) => ({
       id: String(id),
       title: sql.replace(/\s+/g, " ").slice(0, 300),
-      note: `${new Date(at * 1000).toLocaleString()} · ${error ?? `${ms} ms`}`,
+      note: `${when(at)} · ${error ?? [duration(ms), rows !== null && rowCount(rows, rowsPartial)].filter(Boolean).join(" · ")}`,
       code: true,
       choose: () => tabs.open(sql),
     }));
@@ -164,18 +165,18 @@
 </dialog>
 
 <style>
-  dialog { width: min(640px, 92vw); max-height: min(480px, 80vh); margin-top: 10vh; padding: 0; overflow: hidden; border: 1px solid var(--field); border-radius: 6px; background: var(--surface); color: var(--text); }
+  dialog { width: min(640px, 92vw); max-height: min(480px, 80vh); margin-top: 10vh; padding: 0; overflow: hidden; }
   dialog[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr); }
-  dialog::backdrop { background: rgb(0 0 0 / 0.4); }
-  input { height: 44px; padding: 0 16px !important; border: 0 !important; border-bottom: 1px solid var(--border) !important; border-radius: 0 !important; background: transparent !important; font-size: 16px !important; }
+  input { height: 44px; padding: 0 16px !important; border: 0 !important; border-bottom: 1px solid var(--border) !important; border-radius: 0 !important; background: transparent !important; font-size: 15px !important; }
   input:focus-visible { outline: none; }
   p { padding: 12px 16px; }
-  ul { grid-row: 3; margin: 0; padding: 4px; overflow-y: auto; list-style: none; }
-  li { display: flex; align-items: center; gap: 12px; min-height: 32px; padding: 4px 12px; border-radius: 4px; cursor: pointer; }
-  .active { background: var(--selected); }
+  ul { grid-row: 3; margin: 0; padding: 6px; overflow-y: auto; list-style: none; }
+  li { display: flex; align-items: center; gap: 12px; min-height: 32px; padding: 4px 12px; border-radius: 7px; cursor: pointer; }
+  .active { background: var(--selected); color: var(--on-selected); }
+  .active .muted { color: inherit; }
   .disabled { color: var(--muted); cursor: default; }
   .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .code { font: 13px var(--mono); }
+  .code { font: 12px var(--mono); }
   .note { flex: none; max-width: 45%; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-  kbd { color: var(--muted); font: 12px var(--mono); white-space: nowrap; }
+  kbd { white-space: nowrap; }
 </style>

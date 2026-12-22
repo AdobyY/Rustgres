@@ -96,18 +96,18 @@
 {/snippet}
 
 <style>
-  section { height: 100%; padding: 16px 20px; overflow: auto; }
+  section { height: 100%; padding: 20px 24px; overflow: auto; }
   section > :global(p) { margin-top: 4px; }
   h3 { margin: 20px 0 8px; font-size: 14px; }
   .scroll { overflow-x: auto; }
-  table { border-collapse: collapse; font: 13px/1.5 var(--mono); }
-  th { font-family: var(--sans); text-align: left; }
+  table { border-collapse: collapse; font: 12px/1.6 var(--mono); }
+  th { color: var(--muted); font: 500 12px/1.5 var(--sans); text-align: left; }
   th, td { padding: 4px 24px 4px 0; border-bottom: 1px solid var(--border); vertical-align: top; }
   td.text { font-family: var(--sans); }
-  dl { display: grid; gap: 8px; margin: 0; font: 13px/1.5 var(--mono); overflow-wrap: anywhere; }
+  dl { display: grid; gap: 8px; margin: 0; font: 12px/1.6 var(--mono); overflow-wrap: anywhere; }
   dt { font-weight: 600; }
   dd { margin: 0; color: var(--muted); }
   .ddl { position: relative; }
   .ddl button { position: absolute; top: 8px; right: 8px; background: var(--surface); }
-  pre { margin: 0; padding: 12px 16px; overflow: auto; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); font: 13px/1.5 var(--mono); }
+  pre { margin: 0; padding: 12px 16px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); font: 12px/1.6 var(--mono); }
 </style>

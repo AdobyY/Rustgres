@@ -22,7 +22,7 @@ const LOGIN_BODY_LIMIT: usize = 16 * 1024;
 /// CodeMirror adds style elements, so inline styles must be allowed.
 const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; \
     style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; \
-    form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+    font-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 pub fn router(state: AppState) -> Router {
     let private = Router::new()

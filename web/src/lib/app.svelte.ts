@@ -1,14 +1,21 @@
+import type { CatalogObject } from "./catalog.svelte";
 import { api, ApiFail, errorText, whenLoggedOut, type Connection } from "./api";
 
 export type Theme = "system" | "dark" | "light";
 const THEMES: Theme[] = ["system", "dark", "light"];
+
+export type Category = "general" | "editor" | "execution" | "results" | "connections" | "shortcuts";
 
 /** A question that must be answered before something is lost. */
 export interface Question {
   title: string;
   text: string;
   confirm: string;
-  answer: (yes: boolean) => void;
+  /** The statements that would run. */
+  sql?: string;
+  /** Something that can be included as well. */
+  option?: string;
+  answer: (yes: boolean, option: boolean) => void;
 }
 
 export const app = $state({
@@ -16,8 +23,12 @@ export const app = $state({
   loggedIn: null as boolean | null,
   connections: [] as Connection[],
   connectionId: null as string | null,
-  /** The connection form: closed, for a new connection, or for an existing one. */
-  form: null as null | "new" | Connection,
+  /** The connection screen: closed, the list, or the form for a new connection or an existing one. */
+  form: null as null | "choose" | "new" | Connection,
+  /** What the properties dialog describes. */
+  properties: null as null | CatalogObject | { schema: string },
+  /** The settings, when they are open. */
+  settings: null as Category | null,
   theme: readTheme(),
   /** A message about something that needs attention. */
   notice: null as string | null,
@@ -27,7 +38,7 @@ export const app = $state({
 
 function readTheme(): Theme {
   const saved = localStorage.getItem("theme") as Theme;
-  return THEMES.includes(saved) ? saved : "system";
+  return THEMES.includes(saved) ? saved : "light";
 }
 
 const prefersLight = matchMedia("(prefers-color-scheme: light)");
@@ -38,8 +49,10 @@ export function applyTheme() {
   document.documentElement.dataset.theme = app.theme === "system" ? system : app.theme;
 }
 
-export function nextTheme() {
-  app.theme = THEMES[(THEMES.indexOf(app.theme) + 1) % THEMES.length]!;
+export const nextTheme = () => setTheme(THEMES[(THEMES.indexOf(app.theme) + 1) % THEMES.length]!);
+
+export function setTheme(theme: Theme) {
+  app.theme = theme;
   // Kept in the browser too, so the page never flashes the other theme while loading.
   localStorage.setItem("theme", app.theme);
   applyTheme();
@@ -50,6 +63,9 @@ whenLoggedOut(() => (app.loggedIn = false));
 
 /** Work to finish before the workspace is shown. */
 export const whenEntering: (() => Promise<void>)[] = [];
+
+/** Work to do once the workspace is there. */
+export const whenEntered: (() => void)[] = [];
 
 /** Shows a background failure, unless it was only the login running out. */
 export function report(work: Promise<unknown>) {
@@ -82,6 +98,7 @@ export async function enter() {
   await Promise.all(whenEntering.map((load) => load()));
   setConnections(connections);
   app.loggedIn = true;
+  for (const work of whenEntered) work();
 }
 
 function setConnections(connections: Connection[]) {
@@ -106,13 +123,16 @@ export function currentConnection(): Connection | undefined {
   return app.connections.find((c) => c.id === app.connectionId);
 }
 
-export function ask(question: Omit<Question, "answer">): Promise<boolean> {
+export const ask = (question: Omit<Question, "answer" | "option">) => askWith(question).then(({ yes }) => yes);
+
+/** Asks, and also returns whether the question's option was chosen. */
+export function askWith(question: Omit<Question, "answer">): Promise<{ yes: boolean; option: boolean }> {
   return new Promise((resolve) => {
     app.question = {
       ...question,
-      answer: (yes) => {
+      answer: (yes, option) => {
         app.question = null;
-        resolve(yes);
+        resolve({ yes, option });
       },
     };
   });

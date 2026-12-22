@@ -39,5 +39,5 @@
   li { padding: 6px 10px; border-left: 2px solid var(--border); }
   li + li { margin-top: 4px; }
   li.failed { border-color: var(--danger); background: var(--removed); }
-  code { font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  code { font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

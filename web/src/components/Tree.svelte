@@ -1,12 +1,15 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { app } from "../lib/app.svelte";
+  import { app, currentConnection } from "../lib/app.svelte";
   import { catalog, type TreeRow } from "../lib/catalog.svelte";
+  import type { IconName } from "../lib/icons";
   import { layout } from "../lib/layout.svelte";
+  import { treeMenu } from "../lib/menus";
+  import { preferences } from "../lib/preferences.svelte";
   import { tabs } from "../lib/tabs.svelte";
   import Icon from "./Icon.svelte";
 
-  const HEIGHT = 26;
+  const HEIGHT = $derived(preferences.density === "compact" ? 24 : 28);
   const uid = $props.id();
 
   let box: HTMLDivElement;
@@ -16,7 +19,7 @@
 
   $effect(() => {
     const id = app.connectionId;
-    untrack(() => catalog.use(id));
+    untrack(() => catalog.use(id, currentConnection()?.defaultSchema));
   });
 
   const rows = $derived(catalog.rows);
@@ -52,6 +55,10 @@
 
   function keys(event: KeyboardEvent) {
     const row = rows[active];
+    if (row && (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))) {
+      event.preventDefault();
+      return treeMenu(row, document.getElementById(`${uid}-${row.key}`) ?? box);
+    }
     if (!row || event.ctrlKey || event.metaKey || event.altKey) return;
     const page = Math.max(1, Math.floor(height / HEIGHT) - 1);
     if (event.key === "ArrowDown") select(active + 1);
@@ -71,7 +78,7 @@
     event.preventDefault();
   }
 
-  const icons: Record<string, "table" | "view" | "function" | "sequence" | "type"> = {
+  const icons: Record<string, IconName> = {
     table: "table",
     "foreign table": "table",
     view: "view",
@@ -82,13 +89,24 @@
     sequence: "sequence",
     type: "type",
   };
+  const icon = (row: TreeRow): IconName | undefined =>
+    row.object ? icons[row.object.kind] : row.kind === "schema" ? "schema" : row.kind === "group" ? "folder" : undefined;
+
+  const schemas = $derived(catalog.schemas.length);
+  const tables = $derived(catalog.schemas.reduce((sum, schema) => sum + schema.tables, 0));
+  const plural = (count: number, one: string) => `${count.toLocaleString("en")} ${one}${count === 1 ? "" : "s"}`;
+
+  const describe = (row: TreeRow) =>
+    [row.error && `Could not be read: ${row.error}`, row.object?.estimate !== undefined && `about ${row.count} rows`]
+      .filter(Boolean)
+      .join(". ") || undefined;
 </script>
 
 <aside aria-label="Schema">
   <div class="head">
     <input
       type="search"
-      placeholder="Filter"
+      placeholder="Search tables, views…"
       aria-label="Filter"
       value={catalog.filter}
       oninput={(event) => catalog.search(event.currentTarget.value)}
@@ -102,12 +120,18 @@
         }
       }}
     />
-    <button class="icon" aria-label="Refresh schema" title="Refresh schema" onclick={() => catalog.refresh()}>
-      <Icon name="refresh" />
+    <button class="icon" aria-label="Refresh all schemas" title="Refresh all schemas" onclick={() => catalog.refresh()}>
+      <span class={["turning", { busy: catalog.loading }]}><Icon name="refresh" /></span>
+    </button>
+    <button class="icon" aria-label="Collapse all" title="Collapse all" onclick={() => catalog.collapse()}>
+      <Icon name="collapse" />
     </button>
   </div>
   {#if catalog.error}
-    <p class="error message" role="alert">{catalog.error}</p>
+    <div class="error message" role="alert">
+      <p>{catalog.error}</p>
+      <button onclick={() => catalog.refresh()}>Try again</button>
+    </div>
   {:else if catalog.filter && !rows.length && !catalog.loading}
     <p class="muted message">No matches</p>
   {/if}
@@ -135,12 +159,21 @@
           aria-level={row.depth + 1}
           aria-expanded={row.open}
           aria-selected={index === active}
+          aria-busy={row.busy}
+          aria-describedby={describe(row) ? `${uid}-${row.key}-more` : undefined}
           title={row.object ? `${row.schema}.${row.label}${row.object.arguments !== undefined ? `(${row.object.arguments})` : ""}` : undefined}
           style:top="{index * HEIGHT}px"
+          style:height="{HEIGHT}px"
           style:padding-left="{4 + row.depth * 14}px"
           onclick={() => {
             activeKey = row.key;
             use(row);
+          }}
+          oncontextmenu={(event) => {
+            event.preventDefault();
+            activeKey = row.key;
+            box.focus();
+            treeMenu(row, { x: event.clientX, y: event.clientY });
           }}
         >
           <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -153,39 +186,68 @@
               catalog.toggle(row);
             }}
           >{#if row.open !== undefined}<Icon name="chevron" />{/if}</span>
-          {#if row.object}<span class="muted glyph"><Icon name={icons[row.object.kind]!} /></span>{/if}
+          {#if icon(row)}<span class={["glyph", row.kind]}><Icon name={icon(row)!} /></span>{/if}
           <span class="label">{row.label}</span>
+          {#if describe(row)}<span id="{uid}-{row.key}-more" hidden>{describe(row)}</span>{/if}
           {#if row.note}<span class="muted note">{row.note}</span>{/if}
+          <span class="space"></span>
+          {#if row.busy}
+            <span class="turning busy"><Icon name="refresh" /></span>
+          {:else if row.error}
+            <span class="error" title={row.error}><Icon name="alert" /></span>
+          {:else if row.count}
+            <span class="muted count" data-count={row.count}></span>
+          {/if}
         </div>
       {/each}
     </div>
   </div>
-  <label class="system">
-    <input
-      type="checkbox"
-      checked={catalog.system}
-      onchange={(event) => catalog.showSystem(event.currentTarget.checked)}
-    /> System schemas
-  </label>
+  <footer>
+    <span class="muted">{plural(schemas, "schema")} · {plural(tables, "table")}</span>
+    <label>
+      <input
+        type="checkbox"
+        checked={catalog.system}
+        onchange={(event) => catalog.showSystem(event.currentTarget.checked)}
+      /> System schemas
+    </label>
+  </footer>
 </aside>
 
 <style>
-  aside { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; height: 100%; min-height: 0; background: var(--surface); }
-  .head { display: flex; gap: 4px; padding: 6px; border-bottom: 1px solid var(--border); }
-  .message { grid-row: 2; padding: 8px 12px; overflow-wrap: anywhere; }
-  .tree { grid-row: 3; overflow: hidden auto; }
+  aside { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; height: 100%; min-height: 0; }
+  .head { display: flex; gap: 2px; padding: 0 6px 8px 10px; }
+  .head input { margin-right: 4px; border-color: var(--border); }
+  .message { grid-row: 2; display: grid; justify-items: start; gap: 8px; padding: 8px 14px; overflow-wrap: anywhere; }
+  .message button { color: var(--text); }
+  .tree { grid-row: 3; padding: 0 6px; overflow: hidden auto; scrollbar-width: thin; }
   .tree:focus-visible { outline: none; }
   .tree > div { position: relative; }
-  .row { position: absolute; left: 0; right: 0; display: flex; align-items: center; height: 26px; padding-right: 8px; font-size: 13px; white-space: nowrap; cursor: pointer; }
+  .row { position: absolute; left: 0; right: 0; display: flex; align-items: center; padding-right: 8px; border-radius: 6px; white-space: nowrap; cursor: pointer; }
   .row:hover { background: var(--raised); }
-  .tree:focus .active { background: var(--selected); outline: 1px solid var(--accent); outline-offset: -1px; }
+  .active { background: var(--raised); }
+  .tree:focus .active { background: var(--selected); color: var(--on-selected); }
+  .tree:focus-visible .active { outline: 1.5px solid var(--ring); outline-offset: -1.5px; }
+  .tree:focus .active .muted, .tree:focus .active .glyph { color: inherit; }
   .plain { color: var(--muted); cursor: default; }
-  .chevron { display: grid; place-items: center; flex: none; width: 18px; height: 100%; }
-  .chevron > :global(svg) { width: 12px; transition: transform 100ms; }
+  .chevron { display: grid; place-items: center; flex: none; width: 18px; height: 100%; color: var(--muted); }
+  .chevron > :global(svg) { width: 11px; transition: transform var(--quick); }
   .chevron.open > :global(svg) { transform: rotate(90deg); }
-  .glyph { display: grid; margin-right: 6px; }
+  .glyph { display: grid; margin-right: 7px; color: var(--muted); }
+  .glyph.schema { color: var(--accent); }
   .glyph > :global(svg) { width: 14px; }
   .label { overflow: hidden; text-overflow: ellipsis; }
   .note { margin-left: 6px; overflow: hidden; font-size: 12px; text-overflow: ellipsis; }
-  .system { grid-row: 4; display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; border-top: 1px solid var(--border); font-size: 13px; }
+  .space { flex: 1; }
+  /* Drawn here, because it is no part of the name. */
+  .count::after { content: attr(data-count) / ""; }
+  .count { padding-left: 8px; font-size: 11px; font-variant-numeric: tabular-nums; }
+  .turning { display: grid; }
+  .turning.busy { animation: turn 900ms linear infinite; }
+  .row .turning, .row .error { display: grid; }
+  .row .turning :global(svg), .row .error :global(svg) { width: 13px; }
+  @keyframes turn { to { transform: rotate(360deg); } }
+  footer { grid-row: 4; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; height: 32px; padding: 0 12px; border-top: 1px solid var(--border); font-size: 12px; white-space: nowrap; }
+  footer span { overflow: hidden; text-overflow: ellipsis; }
+  label { display: flex; align-items: center; gap: 6px; }
 </style>
