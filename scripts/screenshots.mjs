@@ -3,10 +3,12 @@
 //   docker compose -f compose.test.yaml up -d --wait pg19
 //   docker compose -f compose.test.yaml run --rm cargo build
 //   docker compose -f compose.test.yaml up -d --force-recreate app
+// The recording also needs ffmpeg.
 // Usage: node scripts/screenshots.mjs [folder]
 // It empties the first of those test servers.
 import { createRequire } from "node:module";
-import { mkdirSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 const { chromium, request } = createRequire(new URL("../web/package.json", import.meta.url))("@playwright/test");
@@ -146,5 +148,78 @@ for (const theme of ["light", "dark"]) {
   await shot(page, `review-${theme}`);
   await page.close();
 }
+
+/** The picture that other sites show beside a link. */
+async function social() {
+  const data = (path, type) => `data:${type};base64,${readFileSync(path).toString("base64")}`;
+  const root = (path) => new URL(`../${path}`, import.meta.url);
+  const font = data(root("site/fonts/inter.woff2"), "font/woff2");
+  const page = await browser.newPage({ viewport: { width: 1280, height: 640 } });
+  await page.setContent(`<style>
+    @font-face { font-family: Inter; src: url(${font}); font-weight: 100 900; }
+    body { margin: 0; height: 640px; background: #f3f1ea; color: #303832; font-family: Inter; overflow: hidden; position: relative; }
+    .logo { position: absolute; left: 56px; top: 56px; width: 250px; }
+    h1 { position: absolute; left: 72px; top: 215px; margin: 0; width: 460px; font-size: 60px; text-wrap: balance; line-height: 1.06; letter-spacing: -.035em; font-weight: 600; }
+    p { position: absolute; left: 72px; top: 520px; margin: 0; font-size: 24px; color: #5b5f56; }
+    .shot { position: absolute; left: 550px; top: 72px; width: 1000px; border-radius: 14px; border: 1px solid #d9d4c8; box-shadow: 0 24px 60px #30383226; }
+  </style><img class="logo" src="${data(root("docs/brand/rustgres-logo.svg"), "image/svg+xml")}">
+  <h1>A calmer place for PostgreSQL.</h1><p>One small Docker image.</p>
+  <img class="shot" src="${data(join(out, "query-light.png"), "image/png")}">`);
+  await page.evaluate(() => document.fonts.ready);
+  await shot(page, "social");
+  await page.close();
+}
+
+/** A query over a million rows, a jump to the last one, then a price edited from the keyboard. */
+async function film() {
+  await send("put", "/settings/theme", { value: "light" });
+  await send("put", "/settings/layout", { value: "{}" });
+  const size = { width: 1120, height: 700 };
+  const context = await browser.newContext({ viewport: size, recordVideo: { dir: join(out, "video"), size } });
+  const page = await context.newPage();
+  const begin = Date.now();
+  await page.goto(URL_);
+  await page.getByLabel("Password").fill("test");
+  await page.getByRole("button", { name: "Log in" }).click();
+  await item(page, "orders").waitFor();
+  await command(page, "New tab");
+  await page.waitForTimeout(900);
+  const skip = (Date.now() - begin) / 1000 - 0.3;
+  const pause = (ms) => page.waitForTimeout(ms);
+  await editor(page).pressSequentially("SELECT n, md5(n::text) FROM generate_series(1, 1000000) n", { delay: 28 });
+  await page.keyboard.press("Escape");
+  await pause(400);
+  await page.keyboard.press("Control+Enter");
+  await page.getByRole("gridcell").first().waitFor();
+  await pause(1100);
+  await page.getByRole("gridcell").first().click();
+  await page.keyboard.press("Control+End");
+  await page.getByRole("gridcell", { name: "1000000", exact: true }).waitFor();
+  await pause(300);
+  await shot(page, "film");
+  await pause(1500);
+  await page.keyboard.press("Control+p");
+  await pause(300);
+  await page.keyboard.type("products", { delay: 70 });
+  await pause(500);
+  await page.keyboard.press("Enter");
+  await page.getByRole("gridcell").nth(9).click();
+  await pause(500);
+  await page.keyboard.press("Enter");
+  await page.getByLabel("Edit value").press("Control+a");
+  await page.keyboard.type("24.50", { delay: 110 });
+  await page.keyboard.press("Enter");
+  await pause(900);
+  await page.getByRole("button", { name: "Review 1 change" }).click();
+  await pause(2200);
+  await context.close();
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-ss", String(skip), "-i", await page.video().path(), "-vf",
+    "fps=10,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle",
+    join(out, "demo.gif")]);
+  rmSync(join(out, "video"), { recursive: true });
+}
+
+await social();
+await film();
 await browser.close();
 await api.dispose();
