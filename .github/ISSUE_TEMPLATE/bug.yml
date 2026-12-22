@@ -1,0 +1,52 @@
+name: Bug
+description: Something does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Remove passwords, host names and private data from everything you paste.
+        Report security problems [privately](https://github.com/ricardojvsoares/Rustgres/security/advisories/new).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you expect instead? Add a screenshot if it helps.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can someone else see it?
+      description: Steps from a fresh start. If SQL is involved, include a small table that shows the problem.
+      placeholder: |
+        1. create table t (id int primary key);
+        2. Open the table and …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Rustgres version
+      description: The image tag, or the commit if you built it yourself.
+    validations:
+      required: true
+  - type: input
+    id: postgres
+    attributes:
+      label: Postgres version
+      description: The result of "show server_version".
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and operating system
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The output of "docker logs rustgres", if it says anything.
+      render: text
