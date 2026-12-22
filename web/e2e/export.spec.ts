@@ -51,5 +51,5 @@ test("a running export shows and can be cancelled", async ({ workspace: page }) 
   await page.waitForTimeout(300);
   await page.keyboard.press("Escape");
   await expect(status(page)).not.toContainText("Exporting");
-  await expect(page.getByRole("alert")).toContainText("canceling statement");
+  await expect(page.getByRole("alert")).toContainText("statement was cancelled");
 });

@@ -4,7 +4,7 @@ import { expect, test } from "./fixtures";
 const item = (page: Page, name: string | RegExp) =>
   page.getByRole("treeitem", { name, exact: typeof name === "string" });
 const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
-const refresh = (page: Page) => page.getByRole("button", { name: "Refresh schema" }).click();
+const refresh = (page: Page) => page.getByRole("button", { name: "Refresh all schemas" }).click();
 
 test("the tree expands lazily, also with the keyboard", async ({ workspace: page, backend }) => {
   await backend.sql(`create schema sales; create table sales.invoices(id int); create view sales.recent as select 1 a;
@@ -123,11 +123,11 @@ test("the tree leaves room for the editor on narrow screens", async ({ workspace
   await expect(tree).toBeVisible();
   await page.setViewportSize({ width: 1000, height: 700 });
   await expect(tree).toBeHidden();
-  await page.getByRole("button", { name: "Schema tree" }).click();
+  await page.getByRole("button", { name: "Sidebar" }).click();
   await expect(tree).toBeVisible();
   await page.setViewportSize({ width: 1280, height: 700 });
   await expect(tree).toBeVisible();
-  await page.getByRole("button", { name: "Schema tree" }).click();
+  await page.getByRole("button", { name: "Sidebar" }).click();
   await expect(tree).toBeHidden();
   await page.waitForTimeout(700);
   await page.reload();
@@ -143,7 +143,7 @@ test("ten thousand tables open quickly", async ({ workspace: page, backend }) =>
   await refresh(page);
   await expect(item(page, "big")).toBeVisible();
   const took = await page.evaluate(async () => {
-    const big = [...document.querySelectorAll<HTMLElement>("[role=treeitem]")].find((e) => e.textContent!.trim() === "big")!;
+    const big = [...document.querySelectorAll<HTMLElement>("[role=treeitem]")].find((e) => e.ariaLabel === "big")!;
     const began = performance.now();
     big.click();
     while (!document.querySelector("[role=tree]")!.textContent!.includes("t_10000")) {
@@ -179,11 +179,11 @@ test("a slow, older refresh does not replace a newer one", async ({ workspace: p
   });
   const replied = page.waitForResponse((r) => r.url().includes("objects?"));
   const asked = page.waitForRequest((r) => r.url().includes("objects?"));
-  await page.getByRole("button", { name: "Refresh schema" }).click();
+  await page.getByRole("button", { name: "Refresh all schemas" }).click();
   await asked;
   await page.waitForTimeout(300);
   await backend.sql("create table fresh(id int)");
-  await page.getByRole("button", { name: "Refresh schema" }).click();
+  await page.getByRole("button", { name: "Refresh all schemas" }).click();
   await expect(item(page, "fresh")).toBeVisible();
   await replied;
   await page.waitForTimeout(1000);

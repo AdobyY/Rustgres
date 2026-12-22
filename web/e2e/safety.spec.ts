@@ -176,7 +176,7 @@ test("a new login does not mix up tabs", async ({ page, backend }) => {
   const [tab] = await (await backend.api.get("/api/tabs")).json();
   await page.context().clearCookies();
   await backend.api.put(`/api/tabs/${tab.id}`, { data: { ...tab, sql: "select 'newer'" } });
-  await button(page, "Refresh schema").click();
+  await button(page, "Refresh all schemas").click();
   await expect(page.getByLabel("Password")).toBeVisible();
   await logInAgain(page);
   await expect(editor(page)).toHaveText("select 'newer'");
