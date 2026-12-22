@@ -70,16 +70,22 @@ class Catalog {
     if (connectionId) void this.refresh();
   }
 
+  private refreshes = 0;
+
   /** Reads everything shown again. */
   async refresh() {
+    const turn = ++this.refreshes;
     this.asked.clear();
     this.complete("public");
     this.version++;
     await this.attempt(async (get) => {
       const schemas = await get<typeof this.schemas>("schemas", { system: this.system });
+      // A newer refresh knows more.
+      if (turn !== this.refreshes) return () => {};
       const names = schemas.map((s) => s.name).filter((name) => this.open.has(schemaKey(name)));
       const lists = await Promise.all(names.map((schema) => get<CatalogObject[]>("objects", { schema })));
       return () => {
+        if (turn !== this.refreshes) return;
         this.schemas = schemas;
         this.objects = Object.fromEntries(names.map((name, i) => [name, lists[i]!]));
       };

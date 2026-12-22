@@ -381,3 +381,100 @@ async fn a_lost_transaction_is_reported_once() {
     })
     .await;
 }
+
+const WORK: &str = "create table done(n int);
+    create function work(n int) returns int language plpgsql as
+        'begin if n < 0 then raise division_by_zero; end if; insert into done values (n); return n; end'";
+
+#[tokio::test]
+async fn side_effects_of_a_select_run_in_full_and_are_kept() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        run(&s, WORK).await.ok();
+        let done = async || -> i64 {
+            db.client().await.query_one("select count(*) from done", &[]).await.unwrap().get(0)
+        };
+        let select = "select work(g) from generate_series(1, 1200) g";
+        let id = result_id(&run(&s, select).await.ok());
+        assert_eq!(done().await, 1200);
+        // The result needs no open transaction, and still scrolls both ways.
+        assert_eq!(backends(&db).await, ["idle"]);
+        assert_eq!(rows(&s, id, 1000).await.ok().rows()[199], &json!(["1200"]));
+        assert_eq!(rows(&s, id, 0).await.ok().rows()[0], &json!(["1"]));
+        assert_eq!(s.count(id).await.unwrap(), 1200);
+        assert_eq!(done().await, 1200);
+
+        // Also when another statement follows.
+        run(&s, &format!("{select}; select 1")).await.ok();
+        assert_eq!(done().await, 2400);
+
+        // A failure keeps nothing, like any failed statement.
+        let out = run(&s, "select work(1000 - g) from generate_series(1, 1200) g").await;
+        assert_eq!(out.one("failed")["error"]["sqlstate"], "22012");
+        assert_eq!((done().await, s.tx()), (2400, Tx::Auto));
+        assert_eq!(run(&s, "select 1").await.ok().all("notice").len(), 0);
+
+        // The user's own transaction decides.
+        run(&s, &format!("begin; {select}")).await.ok();
+        assert_eq!(run(&s, "select count(*) from done").await.ok().rows()[0], &json!(["3600"]));
+        run(&s, "rollback").await.ok();
+        assert_eq!(done().await, 2400);
+
+        run(&s, select).await.ok();
+        r.close("tab").await;
+        assert_eq!(done().await, 3600);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn changed_settings_do_not_lose_a_transaction_silently() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        run(&r.get_or_open("tab", &db.config).await.unwrap(), "begin").await.ok();
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        let fail = r.get_or_open("tab", &changed).await.err().unwrap();
+        assert_eq!(fail.kind, FailKind::Connection);
+        let s = r.get_or_open("tab", &changed).await.unwrap();
+        run(&s, "set search_path = pg_catalog").await.ok();
+
+        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let out = run(&s, "select 1").await.ok();
+        assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_timed_out_session_says_that_its_settings_are_gone() {
+    both(|db| async move {
+        let r = registry(60_000, 800);
+        run(&r.get_or_open("tab", &db.config).await.unwrap(), "set work_mem = '5MB'").await.ok();
+        sleep(Duration::from_millis(1400)).await;
+        let out = run(&r.get_or_open("tab", &db.config).await.unwrap(), "select 1").await.ok();
+        assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn slow_work_does_not_count_as_idle() {
+    both(|db| async move {
+        let r = registry(1000, 60_000);
+        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let slow = |row| {
+            format!("select g, case when g = {row} then pg_sleep(1.2) end from generate_series(1, 2000) g")
+        };
+        let id = result_id(&run(&s, &slow(1)).await.ok());
+        sleep(Duration::from_millis(500)).await;
+        rows(&s, id, 0).await.ok();
+
+        let id = result_id(&run(&s, &slow(1900)).await.ok());
+        assert_eq!(s.count(id).await.unwrap(), 2000);
+        sleep(Duration::from_millis(500)).await;
+        rows(&s, id, 0).await.ok();
+    })
+    .await;
+}

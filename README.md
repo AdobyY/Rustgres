@@ -94,7 +94,8 @@ it: `sudo chown 10001:10001 <folder>`.
 - **Keep it on your own computer, or behind HTTPS.** The commands above accept
   connections from this computer only. Rustgres itself does not speak HTTPS. To
   reach it from elsewhere, put an HTTPS proxy in front of it and set
-  `RUSTGRES_SECURE_COOKIE=true`.
+  `RUSTGRES_SECURE_COOKIE=true`. If logging in then fails with "Requests from
+  other sites are not allowed", make the proxy pass on the `Host` header.
 - **The generated key is stored beside what it protects.** Saved database
   passwords are encrypted, but anyone who copies the whole volume can decrypt
   them, unless you supply `RUSTGRES_KEY` from somewhere else. If you lose the
@@ -111,11 +112,18 @@ other sites.
 ## Good to know
 
 - **An open result keeps a transaction open** on the Postgres server, so that
-  you can scroll it. This holds a snapshot, which delays vacuum, and may use
-  temporary disk space. It ends when you run something else in that tab, or
-  after 5 minutes without scrolling.
+  you can scroll it. This delays vacuum, may use temporary disk space, and makes
+  `ALTER TABLE` and similar statements on that table wait. It ends when you run
+  something else in that tab, close the tab, or after 5 minutes without
+  scrolling. Schema changes that you run in Rustgres close such results
+  themselves. Other programs, such as a migration tool, have to wait.
 - **"Go to end" and exports run the whole query.** Until then, Postgres does
-  only the work for the rows you have seen, and calls functions only for them.
+  only the work for the rows you have seen.
+- **A query that calls a function which may change data runs in full** and is
+  committed at once, as in `psql`. Rustgres goes by the function's volatility.
+  Postgres treats functions as `VOLATILE` unless they are declared otherwise, so
+  declare read-only ones `STABLE` to see the first rows of a large result
+  sooner. Functions called only through operators or casts are not noticed.
 - **Closing the browser ends its sessions** after 10 minutes, and rolls back
   open transactions. The text of your tabs is kept.
 - **Editing needs a primary key**, and is off while a tab has a transaction that

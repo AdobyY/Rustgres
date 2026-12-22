@@ -6,7 +6,7 @@ use super::{
     session::Session,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, Instant},
 };
@@ -37,8 +37,9 @@ struct Entry {
 #[derive(Default)]
 struct Tabs {
     entries: HashMap<String, Entry>,
-    /// Tabs whose open transaction was rolled back because their browser went quiet.
-    timed_out: HashSet<String>,
+    /// Tabs whose session was closed because their browser went quiet, and whether that rolled back
+    /// an open transaction.
+    timed_out: HashMap<String, bool>,
 }
 
 type Entries = Mutex<Tabs>;
@@ -90,16 +91,24 @@ impl Registry {
 
     fn next(&self, tab: &str, config: &ConnConfig) -> Result<Next, PgFail> {
         let mut tabs = lock(&self.entries);
-        if tabs.timed_out.remove(tab) {
+        let closed = |lost_transaction: bool, message: &str| match lost_transaction {
+            true => Err(PgFail::new(FailKind::Connection, message)),
+            false => Ok(Next::Open { reopened: true }),
+        };
+        if let Some(lost_transaction) = tabs.timed_out.remove(tab) {
             let message = "This tab was out of contact for too long, so its connection was closed.";
-            return Err(PgFail::new(FailKind::Connection, message));
+            return closed(lost_transaction, message);
         }
         let Some(entry) = tabs.entries.get_mut(tab) else {
             return Ok(Next::Open { reopened: false });
         };
         entry.last_seen = Instant::now();
         if entry.config != *config {
-            return Ok(Next::Open { reopened: false });
+            let lost_transaction = entry.session.tx() != Tx::Auto;
+            tabs.entries.remove(tab);
+            let message = "The connection's settings were changed, so this tab's connection was \
+                           closed.";
+            return closed(lost_transaction, message);
         }
         if !entry.session.is_lost() {
             return Ok(Next::Session(entry.session.clone()));
@@ -137,6 +146,21 @@ impl Registry {
         };
         if let Some(entry) = entry {
             let _ = entry.session.cancel().await;
+            // Commits what a query may have changed in ways that were not foreseen.
+            entry.session.close_idle_cursor(Duration::ZERO).await;
+        }
+    }
+
+    /// Closes the results that other tabs of this connection hold open but are not reading.
+    /// Their transactions would make a schema change wait.
+    pub async fn release_results(&self, tab: &str, config: &ConnConfig) {
+        let others: Vec<Arc<Session>> = {
+            let tabs = lock(&self.entries);
+            let others = tabs.entries.iter().filter(|(id, e)| *id != tab && e.config == *config);
+            others.map(|(_, entry)| entry.session.clone()).collect()
+        };
+        for session in others {
+            session.close_idle_cursor(Duration::ZERO).await;
         }
     }
 }
@@ -152,19 +176,24 @@ async fn clean_up(entries: Weak<Entries>, limits: Limits) {
     loop {
         timer.tick().await;
         let Some(entries) = entries.upgrade() else { return };
+        let mut ended = Vec::new();
         let sessions: Vec<Arc<Session>> = {
             let mut tabs = lock(&entries);
             let Tabs { entries, timed_out } = &mut *tabs;
             entries.retain(|tab, entry| {
                 let keep =
                     entry.last_seen.elapsed() < limits.session_idle || entry.session.is_busy();
-                if !keep && entry.session.tx() != Tx::Auto {
-                    timed_out.insert(tab.clone());
+                if !keep {
+                    timed_out.insert(tab.clone(), entry.session.tx() != Tx::Auto);
+                    ended.push(entry.session.clone());
                 }
                 keep
             });
             entries.values().map(|entry| entry.session.clone()).collect()
         };
+        for session in ended {
+            session.close_idle_cursor(Duration::ZERO).await;
+        }
         for session in sessions {
             session.close_idle_cursor(limits.cursor_idle).await;
         }

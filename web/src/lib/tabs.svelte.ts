@@ -9,6 +9,13 @@ import { incomplete, saveBlob, saveLink, type Format } from "./export";
 import { hasRows, Table } from "./table.svelte";
 
 const SAVE_DELAY = 500;
+/** The longest that steady typing can put off a save. */
+const SAVE_WITHIN = 2_000;
+const RETRY_DELAY = 3_000;
+/** Browsers send only this much while a page closes. */
+const KEEPALIVE_LIMIT = 20_000;
+/** Loading that takes longer than this is shown, and can be cancelled. */
+const SHOW_LOADING = 300;
 const PING_INTERVAL = 60_000;
 /** How often arriving rows are drawn. */
 const DRAW_INTERVAL = 50;
@@ -63,7 +70,7 @@ export class Result {
     readonly sql: string,
     tab: Tab,
   ) {
-    this.pages = new PageCache((offset) => this.load(tab, offset));
+    this.pages = new PageCache((offset) => tab.waitFor(this.load(tab, offset)));
     this.pages.onChange = () => this.version++;
     this.pages.onError = (e) => {
       if (!(e instanceof ApiFail && e.code === "expired")) app.notice = errorText(e);
@@ -131,7 +138,8 @@ export class Result {
   async count(tab: Tab) {
     if (!this.canPage) return;
     try {
-      const { count } = await api<{ count: number }>("GET", `/tabs/${tab.id}/results/${this.resultId}/count`);
+      const path = `/tabs/${tab.id}/results/${this.resultId}/count`;
+      const { count } = await tab.waitFor(api<{ count: number }>("GET", path));
       this.total = this.known = count;
     } catch (e) {
       if (e instanceof ApiFail && e.pg) this.expired = true;
@@ -159,6 +167,9 @@ export class Tab {
   tx = $state<Tx>("auto");
   running = $state(false);
   exporting = $state(false);
+  /** Whether more of a result is taking a while to load. */
+  loading = $state(false);
+  private waiting = 0;
   results = $state<Result[]>([]);
   shown = $state<Result>();
   pane = $state<Pane>("result");
@@ -178,6 +189,9 @@ export class Tab {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private saving: Promise<void> | null = null;
   private dirty = false;
+  /** When the oldest unsaved change was made. */
+  private dirtySince = 0;
+  private saveFailed = false;
 
   constructor(saved: { id: string; connectionId: string; title: string; sql: string; revision: number; tx?: Tx; object?: CatalogObject }) {
     this.id = saved.id;
@@ -193,9 +207,51 @@ export class Tab {
   edit(sql: string) {
     this.sql = sql;
     this.errorAt = null;
+    if (!this.dirty) this.dirtySince = Date.now();
     this.dirty = true;
+    this.saveIn(Math.max(0, Math.min(SAVE_DELAY, this.dirtySince + SAVE_WITHIN - Date.now())));
+  }
+
+  private saveIn(delay: number) {
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => report(this.save()), SAVE_DELAY);
+    this.timer = setTimeout(async () => {
+      try {
+        await this.save();
+      } catch (e) {
+        // Say it once, and keep trying. While logged out, the next login saves.
+        if (!this.saveFailed) report(Promise.reject(e));
+        this.saveFailed = true;
+        if (app.loggedIn) this.saveIn(RETRY_DELAY);
+      }
+    }, delay);
+  }
+
+  /** Whether closing the page now could lose text. */
+  get atRisk() {
+    return this.dirty && (this.saveFailed || this.saving !== null || this.sql.length >= KEEPALIVE_LIMIT);
+  }
+
+  /** Takes over what the server has saved, unless there is unsaved text here. */
+  refresh(saved: { title: string; sql: string; revision: number; tx?: Tx }) {
+    this.tx = saved.tx ?? "auto";
+    if (this.dirty || this.revision === saved.revision) return;
+    this.title = saved.title;
+    this.sql = saved.sql;
+    this.revision = saved.revision;
+    this.replaced++;
+  }
+
+  /** Whether the tab exists only here. */
+  get unsaved() {
+    return this.dirty || !!this.object;
+  }
+
+  /** Stops saving, before the tab is deleted. */
+  async stopSaving() {
+    clearTimeout(this.timer);
+    this.dirty = false;
+    await this.saving?.catch(() => {});
+    this.dirty = false;
   }
 
   /** Saves unsaved text, after any save already on its way. */
@@ -208,6 +264,7 @@ export class Tab {
     this.saving = work.finally(() => (this.saving = null));
     try {
       await this.saving;
+      this.saveFailed = false;
     } catch (e) {
       this.dirty = true;
       throw e;
@@ -219,8 +276,7 @@ export class Tab {
     const position = tabs.list.filter((tab) => !tab.object).indexOf(this);
     try {
       const body = { connectionId, title, sql, position, revision };
-      // Browsers limit what may be sent while a page closes.
-      const options = { keepalive: keepalive && sql.length < 20_000 };
+      const options = { keepalive: keepalive && sql.length < KEEPALIVE_LIMIT };
       const reply = await request("PUT", `/tabs/${this.id}`, body, options);
       this.revision = (await reply.json()).revision;
     } catch (e) {
@@ -389,9 +445,21 @@ export class Tab {
   async cancel() {
     if (this.exporting) await api("POST", `/tabs/${this.id}/cancel`);
     // A request that arrives before the statement starts has no effect, so repeat it.
-    while (this.running) {
+    while (this.running || this.waiting) {
       await api("POST", `/tabs/${this.id}/cancel`);
-      for (let i = 0; i < 20 && this.running; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+      for (let i = 0; i < 20 && (this.running || this.waiting); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  /** Counts `work` as loading, which can be cancelled. */
+  async waitFor<T>(work: Promise<T>): Promise<T> {
+    this.waiting++;
+    const timer = setTimeout(() => (this.loading = true), SHOW_LOADING);
+    try {
+      return await work;
+    } finally {
+      clearTimeout(timer);
+      if (!--this.waiting) this.loading = false;
     }
   }
 
@@ -399,6 +467,7 @@ export class Tab {
     await api("POST", `/tabs/${this.id}/connect`, { connectionId: this.connectionId });
     this.failure = null;
     this.messages = [{ kind: "info", text: "Connected." }];
+    await this.table?.load();
   }
 }
 
@@ -438,7 +507,16 @@ class Tabs {
 
   async load() {
     const saved = await api<ConstructorParameters<typeof Tab>[0][]>("GET", "/tabs");
-    this.list = saved.map((tab) => new Tab(tab));
+    // After logging in again, tabs may hold text that never reached the server.
+    const open = new Map(this.list.map((tab) => [tab.id, tab]));
+    const merged = saved.map((tab) => {
+      const known = open.get(tab.id);
+      open.delete(tab.id);
+      known?.refresh(tab);
+      return known ?? new Tab(tab);
+    });
+    this.list = [...merged, ...[...open.values()].filter((tab) => tab.unsaved)];
+    this.saveAll();
     try {
       this.chosen = JSON.parse(localStorage.getItem("tabs") ?? "{}");
     } catch {
@@ -504,6 +582,7 @@ class Tabs {
     this.list = this.list.filter((other) => other !== tab);
     if (tab.sql.trim()) this.closed.push(tab);
     this.ensure();
+    await tab.stopSaving();
     await api("DELETE", `/tabs/${tab.id}`);
   }
 
@@ -514,8 +593,20 @@ class Tabs {
 
   /** Drops the tabs of a deleted connection. */
   forget(connectionId: string) {
+    for (const tab of this.list) if (tab.connectionId === connectionId) void tab.stopSaving();
     this.list = this.list.filter((tab) => tab.connectionId !== connectionId);
     this.closed = this.closed.filter((tab) => tab.connectionId !== connectionId);
+  }
+
+  /** Prepares for logging out. Returns whether to go on. */
+  async leave(): Promise<boolean> {
+    for (const tab of this.list) {
+      if (tab.table && !(await tab.table.mayDiscard("Logging out"))) return false;
+    }
+    await Promise.all(this.list.map((tab) => tab.save()));
+    this.list = [];
+    this.closed = [];
+    return true;
   }
 
   saveAll(leaving = false) {
@@ -539,8 +630,8 @@ setInterval(() => {
 
 addEventListener("pagehide", () => tabs.saveAll(true));
 addEventListener("beforeunload", (event) => {
-  // Queries are saved. Changes to rows are not.
-  if (tabs.list.some((tab) => tab.table?.count)) event.preventDefault();
+  // Text is saved while the page closes, if it can be. Changes to rows are not.
+  if (tabs.list.some((tab) => tab.table?.count || tab.atRisk)) event.preventDefault();
 });
 addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") tabs.saveAll();

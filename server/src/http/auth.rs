@@ -144,15 +144,15 @@ pub async fn require_same_origin(request: Request, next: Next) -> Response {
 }
 
 fn is_same_origin(headers: &HeaderMap) -> bool {
-    let text = |value: Option<&HeaderValue>| value.and_then(|v| v.to_str().ok()).map(str::to_owned);
-    if headers.contains_key(header::ORIGIN) {
-        let origin = text(headers.get(header::ORIGIN));
-        let host = text(headers.get(header::HOST));
-        let origin = origin.as_deref().and_then(|o| o.split_once("://")).map(|(_, host)| host);
-        return origin.is_some() && origin == host.as_deref();
+    // The browser's own judgement, which pages cannot change. Browsers send it over HTTPS and to
+    // localhost. It also holds behind a proxy that changes the Host header.
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return site == "same-origin" || site == "none";
     }
-    match headers.get("sec-fetch-site") {
-        None => true,
-        Some(site) => site == "same-origin" || site == "none",
+    let text = |name| headers.get(name).and_then(|value: &HeaderValue| value.to_str().ok());
+    if !headers.contains_key(header::ORIGIN) {
+        return true;
     }
+    let origin = text(header::ORIGIN).and_then(|o| o.split_once("://")).map(|(_, host)| host);
+    origin.is_some() && origin == text(header::HOST)
 }

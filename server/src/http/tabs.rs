@@ -10,6 +10,7 @@ use crate::{
         export::{Encoder, Format},
         session::{Exported, Session},
     },
+    sql,
     store::{EditorTab, HistoryItem, SaveTab, Store},
 };
 use axum::{
@@ -105,6 +106,9 @@ pub async fn run(
 ) -> Result<Response> {
     let config = resolve(&app, &body.connection_id).await?;
     let session = app.sessions.get_or_open(&id, &config).await?;
+    if sql::split(&body.script).iter().any(|statement| sql::needs_table_alone(&statement.text)) {
+        app.sessions.release_results(&id, &config).await;
+    }
     let (sender, receiver) = mpsc::channel(QUEUE);
     tokio::spawn(async move { session.run(&body.script, sender).await });
     let history =

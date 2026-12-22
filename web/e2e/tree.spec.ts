@@ -167,3 +167,25 @@ test("the editor keeps its undo history while a table is shown", async ({ worksp
   await editor(page).press("Control+z");
   await expect(editor(page)).toHaveText("select 1");
 });
+
+test("a slow, older refresh does not replace a newer one", async ({ workspace: page, backend }) => {
+  let slow = true;
+  await page.route("**/catalog/objects?*", async (route) => {
+    if (!slow) return route.continue();
+    slow = false;
+    const old = await route.fetch();
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await route.fulfill({ response: old });
+  });
+  const replied = page.waitForResponse((r) => r.url().includes("objects?"));
+  const asked = page.waitForRequest((r) => r.url().includes("objects?"));
+  await page.getByRole("button", { name: "Refresh schema" }).click();
+  await asked;
+  await page.waitForTimeout(300);
+  await backend.sql("create table fresh(id int)");
+  await page.getByRole("button", { name: "Refresh schema" }).click();
+  await expect(item(page, "fresh")).toBeVisible();
+  await replied;
+  await page.waitForTimeout(1000);
+  await expect(item(page, "fresh")).toBeVisible();
+});

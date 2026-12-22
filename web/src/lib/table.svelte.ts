@@ -152,6 +152,30 @@ export class Table {
     this.stage(id, Object.keys(set).length ? { type: "update", key, xmin, set } : undefined);
   }
 
+  /** Stages NULL in every given column of some rows, which must be loaded. */
+  setNull(result: Result, first: number, last: number, columns: number[]) {
+    const names = columns.map((column) => this.column(column)!.name);
+    const nulls = Object.fromEntries(names.map((name) => [name, null]));
+    this.inserts = this.inserts.map((insert, i) =>
+      i >= first && i <= last ? { ...insert, values: { ...insert.values, ...nulls } } : insert,
+    );
+    const staged = new Map(this.staged);
+    for (let row = Math.max(first, this.inserts.length); row <= last; row++) {
+      const { id, key, xmin } = this.identity(result, row)!;
+      const change = staged.get(id);
+      if (change?.type === "delete") continue;
+      const set: Values = { ...change?.set, ...nulls };
+      const cells = result.row(row - this.inserts.length)!;
+      columns.forEach((column, i) => {
+        if (cells[column] === null) delete set[names[i]!];
+      });
+      if (Object.keys(set).length) staged.set(id, { type: "update", key, xmin, set });
+      else staged.delete(id);
+    }
+    this.staged = staged;
+    this.failed = null;
+  }
+
   private stage(id: string, change?: Exclude<Change, { type: "insert" }>) {
     const staged = new Map(this.staged);
     if (change) staged.set(id, change);
@@ -164,12 +188,16 @@ export class Table {
     this.inserts = [...this.inserts, { id: crypto.randomUUID(), values: {} }];
   }
 
+  /** Stages the deletion of some rows, which must be loaded. */
   remove(result: Result, first: number, last: number) {
     const inserts = this.inserts.length;
+    const staged = new Map(this.staged);
     for (let row = Math.max(first, inserts); row <= last; row++) {
-      const identity = this.identity(result, row);
-      if (identity) this.stage(identity.id, { type: "delete", key: identity.key, xmin: identity.xmin });
+      const { id, key, xmin } = this.identity(result, row)!;
+      staged.set(id, { type: "delete", key, xmin });
     }
+    this.staged = staged;
+    this.failed = null;
     if (first < inserts) this.inserts = this.inserts.filter((_, i) => i < first || i > last);
   }
 

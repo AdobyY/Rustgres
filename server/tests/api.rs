@@ -291,3 +291,24 @@ async fn statements_are_explained() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn an_unused_result_does_not_block_schema_changes() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let run = async |tab: &str, script: &str| {
+            let body = json!({ "connectionId": id, "script": script });
+            app.post(&format!("/api/tabs/{tab}/run"), body).await.ok().lines()
+        };
+        run("a", "create table t as select generate_series(1, 2000) g").await.ok();
+        let result = run("a", "select * from t").await.ok().one("columns")["resultId"].clone();
+        run("b", "select * from t").await.ok();
+        run("b", "insert into t values (0)").await.ok();
+        let rows = format!("/api/tabs/a/results/{result}/rows?offset=500");
+        app.get(&rows).await.ok().lines().ok();
+
+        run("b", "set lock_timeout = '1s'; alter table t add column x int").await.ok();
+        assert_eq!(app.get(&rows).await.ok().lines().one("failed")["error"]["kind"], "expired");
+    })
+    .await;
+}

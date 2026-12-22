@@ -1,3 +1,9 @@
+<script lang="ts" module>
+  /** A text field turns every line ending into LF. Only CRLF throughout can be put back. */
+  export const mixedLineEndings = (value: string | null) =>
+    !!value?.includes("\r") && /\r|\n/.test(value.replaceAll("\r\n", ""));
+</script>
+
 <script lang="ts">
   interface Props {
     /** The current text, or `null` for NULL. */
@@ -30,7 +36,8 @@
     if (closed) return;
     closed = true;
     // An untouched NULL stays NULL. A text that was typed and erased is empty.
-    done(keep && touched && text !== value ? text : undefined, move);
+    const result = value?.includes("\r\n") ? text.replace(/\r?\n/g, "\r\n") : text;
+    done(keep && touched && result !== value ? result : undefined, move);
   }
 
   function keys(event: KeyboardEvent) {

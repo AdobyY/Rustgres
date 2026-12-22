@@ -259,6 +259,20 @@ pub fn is_ddl(text: &str) -> bool {
         if ["create", "alter", "drop", "comment", "import"].contains(&word.as_str()))
 }
 
+/// Whether a statement may have to wait until no other transaction uses a table.
+pub fn needs_table_alone(text: &str) -> bool {
+    let words = first_words(text, 5);
+    match words.first().map(String::as_str) {
+        Some("create") => words.iter().any(|word| word == "replace" || word == "concurrently"),
+        Some(first) => [
+            "alter", "drop", "truncate", "vacuum", "cluster", "lock", "reindex", "refresh", "do",
+            "call",
+        ]
+        .contains(&first),
+        None => false,
+    }
+}
+
 /// The first unquoted words of a statement, in lower case.
 pub fn first_words(text: &str, count: usize) -> Vec<String> {
     let words = Scanner { text, at: 0 }.map_while(|(token, ..)| match token {

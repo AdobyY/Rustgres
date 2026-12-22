@@ -58,12 +58,16 @@ async function deleteConnection() {
   await refreshConnections();
 }
 
+async function leave() {
+  if (await tabs.leave()) await logOut();
+}
+
 const COMMANDS: Command[] = [
   { id: "run", title: "Run statement or selection", shortcut: "Ctrl+Enter", within: "editor", enabled: idle, run: () => run(query()!) },
   { id: "run-all", title: "Run everything", shortcut: "Ctrl+Shift+Enter", within: "editor", enabled: idle, run: () => runAll(query()!) },
   {
     id: "cancel", title: "Cancel", shortcut: "Esc", within: "editor",
-    enabled: () => !!(tabs.active?.running || tabs.active?.exporting), run: () => report(tabs.active!.cancel()),
+    enabled: () => !!(tabs.active?.running || tabs.active?.exporting || tabs.active?.loading), run: () => report(tabs.active!.cancel()),
   },
   { id: "new-tab", title: "New tab", shortcut: "Alt+N", enabled: () => !!app.connectionId, run: () => tabs.open() },
   { id: "close-tab", title: "Close tab", shortcut: "Alt+W", enabled: () => !!tabs.active, run: () => report(tabs.close(tabs.active!)) },
@@ -95,7 +99,7 @@ const COMMANDS: Command[] = [
   { id: "edit-connection", title: "Edit connection", enabled: () => !!currentConnection() && app.connectionId !== "env", run: () => (app.form = currentConnection()!) },
   { id: "delete-connection", title: "Delete connection", enabled: () => !!currentConnection() && app.connectionId !== "env", run: () => report(deleteConnection()) },
   { id: "palette", title: "Search commands", shortcut: "Ctrl+K", enabled: always, run: () => (app.palette = "commands") },
-  { id: "log-out", title: "Log out", enabled: always, run: () => report(logOut()) },
+  { id: "log-out", title: "Log out", enabled: always, run: () => report(leave()) },
 ];
 
 export function commands(): Command[] {

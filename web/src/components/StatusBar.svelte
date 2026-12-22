@@ -14,7 +14,7 @@
   });
   const canGoToEnd = $derived(tab.pane === "result" && tab.shown?.total === undefined && tab.shown?.canPage && !tab.shown.expired);
   const parts = $derived([
-    tab.running ? "Running…" : tab.exporting ? "Exporting…" : rows,
+    tab.running ? "Running…" : tab.exporting ? "Exporting…" : tab.loading ? "Loading…" : rows,
     !tab.running && tab.ms !== undefined ? `${tab.ms.toLocaleString("en")} ms` : "",
     { auto: "Autocommit", open: "Transaction open", failed: "Transaction failed" }[tab.tx],
     readOnly ? "Read-only" : "",
@@ -25,7 +25,7 @@
   <span role="status" aria-label="Tab status" class={{ warning: tab.tx !== "auto" }}>
     {parts.filter(Boolean).join(" · ")}
   </span>
-  {#if tab.running || tab.exporting}
+  {#if tab.running || tab.exporting || tab.loading}
     <button onclick={() => report(tab.cancel())}>Cancel <kbd>Esc</kbd></button>
   {:else}
     {#if canGoToEnd}

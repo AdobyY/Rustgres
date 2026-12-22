@@ -60,6 +60,14 @@ async fn cross_origin_changes_are_refused() {
     let evil = app.send("GET", "/api/me", None, &[("sec-fetch-site", "cross-site")]).await;
     assert_eq!(evil.status, StatusCode::FORBIDDEN);
     assert_eq!(logout(&[("origin", "http://localhost:8432")]).await.status, StatusCode::NO_CONTENT);
+    // The session has ended, so the checks after this one refuse the request.
+    // A proxy may change the Host header. The browser's own judgement does not depend on it.
+    const PROXIED: &[(&str, &str)] =
+        &[("origin", "https://db.example.com"), ("sec-fetch-site", "same-origin")];
+    assert_eq!(logout(PROXIED).await.status, StatusCode::UNAUTHORIZED);
+    const EVIL: &[(&str, &str)] =
+        &[("origin", "http://localhost:8432"), ("sec-fetch-site", "cross-site")];
+    assert_eq!(logout(EVIL).await.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

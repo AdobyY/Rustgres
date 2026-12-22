@@ -37,6 +37,10 @@ const EXPORT_PART: usize = 64 * 1024;
 const DIRECT_LIMIT: u64 = 10_000;
 const CURSOR: &str = "rustgres_c";
 
+/// Volatile functions that change nothing. Their rows can be worked out as they are needed.
+const HARMLESS: &str = "'{random,random_normal,gen_random_uuid,uuidv4,uuidv7,clock_timestamp,
+    timeofday,pg_sleep,pg_sleep_for,pg_sleep_until}'";
+
 /// `DEALLOCATE ALL`, sparing the statements the client library prepared for itself.
 const DEALLOCATE_ALL: &str = "DO $$ DECLARE s text; BEGIN
     FOR s IN SELECT name FROM pg_catalog.pg_prepared_statements WHERE from_sql LOOP
@@ -87,14 +91,33 @@ struct State {
     hidden: usize,
 }
 
+impl State {
+    /// Counts the open result's idle time from now, when work on it ends.
+    fn touch(&mut self) {
+        if let Some(cursor) = &mut self.cursor {
+            cursor.last_used = Instant::now();
+        }
+    }
+}
+
 struct Cursor {
     /// Absent when no more rows can be asked for.
     result_id: Option<u64>,
     last_used: Instant,
-    /// Whether Rustgres opened the transaction that holds the cursor.
-    owns_tx: bool,
+    holder: Holder,
     /// What an export contains. Rows may have further columns, which it leaves out.
     columns: Vec<ColumnInfo>,
+}
+
+/// What keeps a cursor open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    /// A transaction that Rustgres opened.
+    Rustgres,
+    /// The user's transaction.
+    User,
+    /// Nothing: its rows are complete, and what the query changed is committed.
+    Complete,
 }
 
 /// How an export ended.
@@ -315,13 +338,16 @@ impl Session {
         let columns: Vec<ColumnInfo> =
             prepared.columns().iter().map(|c| ColumnInfo::new(c.name(), c.type_())).collect();
 
+        let mut side_effects = false;
         if use_cursor {
-            match self.declare(text, plan).await {
-                Ok(()) if !owns_tx => {
-                    let release = format!("RELEASE SAVEPOINT {CURSOR}");
-                    self.exec(&release).await.map_err(|e| self.fail(e))?;
+            match self.declare(text, plan, owns_tx).await {
+                Ok(found) => {
+                    side_effects = found;
+                    if !owns_tx {
+                        let release = format!("RELEASE SAVEPOINT {CURSOR}");
+                        self.exec(&release).await.map_err(|e| self.fail(e))?;
+                    }
                 }
-                Ok(()) => {}
                 // Declaring plans the query without running it, so running it now is safe.
                 Err(e) if e.code() == Some(&SqlState::FEATURE_NOT_SUPPORTED) => {
                     self.undo_guard(owns_tx).await?;
@@ -338,14 +364,34 @@ impl Session {
         }
         let result_id = last.then(|| NEXT_RESULT.fetch_add(1, Ordering::Relaxed));
         let exported = columns[..columns.len().saturating_sub(state.hidden)].to_vec();
+        let (holder, run_all) = match (owns_tx, side_effects) {
+            (true, false) => (Holder::Rustgres, None),
+            (true, true) => (Holder::Complete, Some("COMMIT".to_owned())),
+            (false, false) => (Holder::User, None),
+            (false, true) => {
+                let all = format!("MOVE FORWARD ALL IN {CURSOR}; MOVE ABSOLUTE 0 IN {CURSOR}");
+                (Holder::User, Some(all))
+            }
+        };
         state.cursor =
-            Some(Cursor { result_id, last_used: Instant::now(), owns_tx, columns: exported });
+            Some(Cursor { result_id, last_used: Instant::now(), holder, columns: exported });
+        if let Some(run_all) = run_all {
+            let result = tokio::select! {
+                result = self.exec(&run_all) => result,
+                () = out.closed() => return Err(Stop::Closed),
+            };
+            forward_notices(state, out).await?;
+            if let Err(e) = result {
+                return Err(self.failed_fetch(state, self.fail(e)).await.into());
+            }
+        }
         send(out, Event::Columns { index, result_id, columns }).await?;
         let page = match self.page(state, out).await {
             Ok(page) => page,
             Err(Stop::Fail(fail)) => return Err(self.failed_fetch(state, fail).await.into()),
             Err(closed) => return Err(closed),
         };
+        state.touch();
         forward_notices(state, out).await?;
         let end = match (page.rows < PAGE, last) {
             (true, _) => End::All,
@@ -368,31 +414,44 @@ impl Session {
         self.client.query_typed(&format!("EXPLAIN (VERBOSE, COSTS OFF) {text}"), &[]).await
     }
 
-    /// Declares the cursor.
+    /// Declares the cursor, and returns whether the query may have side effects.
     ///
     /// Moving a cursor back makes Postgres work out the rows again. With volatile functions that
     /// would change values the user has seen, or repeat side effects, so those rows are kept.
+    ///
+    /// Side effects must happen for every row and must last, as they do in `psql`. Such a query is
+    /// declared to outlive its transaction, so that ending the transaction runs all of it.
     async fn declare(
         &self,
         text: &str,
         plan: Result<Vec<Row>, tokio_postgres::Error>,
-    ) -> Result<(), tokio_postgres::Error> {
+        owns_tx: bool,
+    ) -> Result<bool, tokio_postgres::Error> {
         let mut names = Vec::new();
         for line in plan? {
             names.extend(sql::called_functions(line.try_get(0)?));
         }
-        let mut volatile = false;
+        // Absent when no volatile function is called.
+        let mut side_effects: Option<bool> = None;
         if !names.is_empty() {
-            let sql = "SELECT FROM pg_catalog.pg_proc \
-                       WHERE proname = ANY($1) AND provolatile = 'v' LIMIT 1";
-            let found = self.client.query_typed(sql, &[(&names, Type::NAME_ARRAY)]).await?;
-            volatile = !found.is_empty();
+            let sql = format!(
+                "SELECT bool_or(pronamespace <> 'pg_catalog'::regnamespace
+                                OR proname <> ALL({HARMLESS}::name[]))
+                 FROM pg_catalog.pg_proc WHERE proname = ANY($1) AND provolatile = 'v'"
+            );
+            let found = self.client.query_typed(&sql, &[(&names, Type::NAME_ARRAY)]).await?;
+            side_effects = found.first().map(|row| row.try_get(0)).transpose()?.flatten();
         }
-        let query = match volatile {
-            true => format!("WITH q AS MATERIALIZED (\n{text}\n) SELECT * FROM q"),
-            false => text.to_owned(),
+        let hold = if side_effects == Some(true) && owns_tx { "WITH HOLD " } else { "" };
+        let query = match side_effects {
+            // Rows that outlive their transaction are kept anyway.
+            Some(_) if hold.is_empty() => {
+                format!("WITH q AS MATERIALIZED (\n{text}\n) SELECT * FROM q")
+            }
+            _ => text.to_owned(),
         };
-        self.exec(&format!("DECLARE {CURSOR} SCROLL CURSOR FOR {query}")).await
+        self.exec(&format!("DECLARE {CURSOR} SCROLL CURSOR {hold}FOR {query}")).await?;
+        Ok(side_effects == Some(true))
     }
 
     async fn direct(
@@ -516,10 +575,10 @@ impl Session {
     }
 
     async fn failed_fetch(&self, state: &mut State, fail: PgFail) -> PgFail {
-        match state.cursor.take() {
-            Some(Cursor { owns_tx: true, .. }) => {
-                self.roll_back().await;
-            }
+        match state.cursor.take().map(|cursor| cursor.holder) {
+            Some(Holder::Rustgres) => self.roll_back().await,
+            // It does not exist if the query itself failed.
+            Some(Holder::Complete) => drop(self.exec(&format!("CLOSE {CURSOR}")).await),
             _ => self.set_tx(Tx::Failed),
         }
         fail
@@ -527,22 +586,24 @@ impl Session {
 
     async fn close_cursor(&self, state: &mut State) -> Result<(), PgFail> {
         let Some(cursor) = state.cursor.take() else { return Ok(()) };
-        let close = if cursor.owns_tx { "COMMIT".into() } else { format!("CLOSE {CURSOR}") };
+        let owns_tx = cursor.holder == Holder::Rustgres;
+        let close = if owns_tx { "COMMIT".into() } else { format!("CLOSE {CURSOR}") };
         match self.exec(&close).await {
             Ok(()) => Ok(()),
-            Err(e) => Err(self.failed_statement(cursor.owns_tx, e).await),
+            Err(e) => Err(self.failed_statement(owns_tx, e).await),
         }
     }
 
     /// Stops work whose reader has gone.
     async fn abandon(&self, state: &mut State) {
         let _ = self.cancel.cancel_query(self.tls.clone()).await;
-        let check = match state.cursor.take() {
-            Some(Cursor { owns_tx: true, .. }) => {
-                self.roll_back().await;
+        let check = match state.cursor.take().map(|cursor| cursor.holder) {
+            Some(Holder::Rustgres) => return self.roll_back().await,
+            Some(Holder::Complete) => {
+                let _ = self.exec(&format!("CLOSE {CURSOR}")).await;
                 return;
             }
-            Some(_) => format!("CLOSE {CURSOR}"),
+            Some(Holder::User) => format!("CLOSE {CURSOR}"),
             None => "SELECT 1".into(),
         };
         // The cancel request may have arrived too late to fail the user's transaction.
@@ -562,7 +623,9 @@ impl Session {
                 .map_err(|e| self.fail(e))?;
             self.page(state, &out).await
         };
-        let event = match result.await {
+        let result = result.await;
+        state.touch();
+        let event = match result {
             Ok(Page { rows, .. }) => {
                 let ms = started.elapsed().as_millis() as u64;
                 let end = if rows < PAGE { End::All } else { End::More };
@@ -587,6 +650,7 @@ impl Session {
             Ok(messages) => messages,
             Err(e) => return Err(self.failed_page(state, self.fail(e)).await),
         };
+        state.touch();
         let counts = messages.iter().filter_map(|message| match message {
             SimpleQueryMessage::CommandComplete(count) => Some(*count),
             _ => None,
@@ -609,6 +673,7 @@ impl Session {
                 Some(fail.message)
             }
         };
+        state.touch();
         self.export_slot(key).send_replace(Some(Exported { rows, error }));
     }
 
@@ -688,6 +753,7 @@ impl Session {
             Ok(messages) => messages,
             Err(e) => return Err(self.failed_page(state, self.fail(e)).await),
         };
+        state.touch();
         let found = messages.iter().find_map(|message| match message {
             SimpleQueryMessage::Row(row) if column < row.len() => Some(row.try_get(column)),
             _ => None,

@@ -7,7 +7,7 @@
   import { cellText, copyText, isNumeric, toTsv } from "../lib/grid/text";
   import type { Table } from "../lib/table.svelte";
   import type { Result, Tab } from "../lib/tabs.svelte";
-  import CellEditor from "./CellEditor.svelte";
+  import CellEditor, { mixedLineEndings } from "./CellEditor.svelte";
   import CellView from "./CellView.svelte";
 
   interface Props {
@@ -120,7 +120,9 @@
 
   onMount(() => {
     box.addEventListener("wheel", wheel, { passive: false });
-    result.grid = { goToEnd: () => goToEnd(), addRow, deleteRows, setNull, undo,
+    result.grid = { goToEnd: () => goToEnd(), addRow, undo,
+      deleteRows: () => report(deleteRows()),
+      setNull: () => report(setNull()),
       copy: () => report(copy()),
       view: () => report(open()),
       sort: (descending) => sortBy(cursor.column, descending),
@@ -185,8 +187,8 @@
   function change(event: KeyboardEvent): boolean {
     const { key } = event;
     const control = event.ctrlKey || event.metaKey;
-    if (control && key === "Backspace") setNull();
-    else if (control && key === "Delete") deleteRows();
+    if (control && key === "Backspace") report(setNull());
+    else if (control && key === "Delete") report(deleteRows());
     else if (control && key.toLowerCase() === "z") undo();
     else if (control || event.altKey) return false;
     else if (key === "Enter" || key === "F2") report(edit());
@@ -226,6 +228,7 @@
     }
     const { value, incomplete } = await fullValue(row, column);
     if (incomplete) app.notice = "This value cannot be read in full any more. Reload the table to edit it.";
+    else if (mixedLineEndings(value)) app.notice = "This value mixes line endings, and editing it here would change them. Use SQL instead.";
     else if (cursor.row === row && cursor.column === column) editing = { value };
   }
 
@@ -241,15 +244,33 @@
     else if (document.activeElement === document.body) box.focus();
   }
 
-  function setNull() {
+  /** Loads every selected row. Says why and returns nothing when the selection cannot be changed. */
+  async function wholeSelection() {
     if (!total) return;
-    for (let row = selection.top; row <= selection.bottom; row++) {
-      if (table!.state(result, row) === "removed") continue;
-      for (let column = selection.left; column <= selection.right; column++) {
-        if (!writable(column)) return;
-        table!.set(result, row, column, null, stored(row, column));
+    const { top, bottom, left, right } = selection;
+    if (bottom - top >= 10_000) {
+      app.notice = "Change up to 10,000 rows at a time, or use SQL.";
+      return;
+    }
+    const before = lead;
+    if (result.canPage && bottom >= before) await result.pages.fetch(Math.max(0, top - before), bottom - before);
+    // Meanwhile the rows may have moved, or been loaded again.
+    if (lead !== before || tab.shown !== result) return;
+    for (let row = Math.max(top, lead); row <= bottom; row++) {
+      if (!result.row(row - lead)) {
+        app.notice = "Nothing was changed, because some of the selected rows could not be loaded.";
+        return;
       }
     }
+    return { top, bottom, left, right };
+  }
+
+  async function setNull() {
+    const chosen = await wholeSelection();
+    if (!chosen) return;
+    const columns = range(chosen.left, chosen.right + 1);
+    if (!columns.every(writable)) return;
+    table!.setNull(result, chosen.top, chosen.bottom, columns);
     box.focus();
   }
 
@@ -262,9 +283,10 @@
     });
   }
 
-  function deleteRows() {
-    if (!total) return;
-    table!.remove(result, selection.top, selection.bottom);
+  async function deleteRows() {
+    const chosen = await wholeSelection();
+    if (!chosen) return;
+    table!.remove(result, chosen.top, chosen.bottom);
     stay();
   }
 
