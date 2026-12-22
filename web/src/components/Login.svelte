@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, errorText } from "../lib/api";
   import { enter } from "../lib/app.svelte";
+  import Brand from "./Brand.svelte";
 
   let password = $state("");
   let error = $state("");
@@ -27,7 +28,11 @@
 
 <main>
   <form onsubmit={submit}>
-    <h1>Rustgres</h1>
+    <header>
+      <Brand size={52} />
+      <h1>Rustgres</h1>
+      <p class="muted">A calmer place for PostgreSQL.</p>
+    </header>
     <div>
       <label for="password">Password</label>
       <input
@@ -48,7 +53,10 @@
 
 <style>
   main { height: 100%; display: grid; place-items: center; padding: 16px; }
-  form { display: grid; gap: 16px; width: 100%; max-width: 320px; }
-  label { display: block; margin-bottom: 4px; }
+  form { display: grid; gap: 16px; width: 100%; max-width: 340px; padding: 32px; border: 1px solid var(--border); border-radius: 16px; background: var(--popover); box-shadow: var(--shadow); }
+  header { display: grid; justify-items: center; text-align: center; }
+  header h1 { margin-top: 12px; }
+  label { display: block; margin-bottom: 4px; font-weight: 500; }
+  button { min-height: 34px; }
   .error { min-height: 21px; margin-top: 4px; }
 </style>

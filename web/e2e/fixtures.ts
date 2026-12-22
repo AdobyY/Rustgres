@@ -35,6 +35,9 @@ export const test = base.extend<{ backend: Backend; workspace: Page }>({
     }
     await api.put("/api/settings/theme", { data: { value: "system" } });
     await api.put("/api/settings/layout", { data: { value: "{}" } });
+    await api.put("/api/settings/preferences", { data: { value: "{}" } });
+    for (const query of await (await api.get("/api/saved")).json()) await api.delete(`/api/saved/${query.id}`);
+    await api.delete("/api/history?pinned=true");
 
     const form = (database: string) => ({
       ...server, database, name: database, sslMode: "disable", caCert: null, readOnly: false, color: null,

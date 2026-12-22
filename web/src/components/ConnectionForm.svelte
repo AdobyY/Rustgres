@@ -3,6 +3,8 @@
   import { api, ApiFail, errorText, type Connection, type ConnectionFields } from "../lib/api";
   import { app, refreshConnections } from "../lib/app.svelte";
 
+  import Brand from "./Brand.svelte";
+
   let { editing }: { editing: Connection | null } = $props();
 
   const COLORS = ["green", "amber", "red", "blue", "violet"];
@@ -15,7 +17,7 @@
       ? { ...editing, password: null }
       : {
           name: "", host: "localhost", port: 5432, database: "", user: "postgres",
-          password: "", sslMode: "prefer", caCert: null, readOnly: false, color: null,
+          password: "", sslMode: "prefer", caCert: null, readOnly: false, color: null, defaultSchema: null,
         },
   );
   let address = $state("");
@@ -122,6 +124,7 @@
       save();
     }}
   >
+    <Brand size={40} />
     <h1>{editing ? "Edit connection" : "Connect to Postgres"}</h1>
 
     {#if !editing}
@@ -189,6 +192,19 @@
       {:else}
         <input id="name" bind:value={fields.name} autocomplete="off" placeholder="Optional" />
       {/if}
+    </div>
+    <div class="field full">
+      <label for="default-schema">Default schema</label>
+      <input
+        id="default-schema"
+        bind:value={() => fields.defaultSchema ?? "", (value) => (fields.defaultSchema = value.trim() || null)}
+        placeholder="Optional"
+        autocomplete="off"
+        autocapitalize="off"
+        spellcheck="false"
+        aria-describedby="default-schema-help"
+      />
+      <p id="default-schema-help" class="muted">Names without a schema are looked up here first, and the explorer opens it.</p>
     </div>
     {#if fields.sslMode === "verify-full"}
       <div class="field full">
@@ -258,7 +274,8 @@
 </main>
 
 <style>
-  main { height: 100%; overflow: auto; padding: 32px 16px; }
+  main { height: 100%; overflow: auto; padding: 32px 16px; background: var(--bg); }
+  form > :global(svg) { grid-column: 1 / -1; }
   form { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; max-width: 560px; margin: 0 auto; }
   h1, .full { grid-column: 1 / -1; }
   .wide { grid-column: span 4; }
@@ -266,12 +283,13 @@
   .field.wide { grid-column: span 4; }
   .full.field, .half { grid-column: span 3; }
   .full.field { grid-column: 1 / -1; }
-  label { display: block; margin-bottom: 4px; }
+  label { display: block; margin-bottom: 4px; font-weight: 500; }
+  .muted, .error { font-size: 12px; }
   fieldset { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 0; border: 0; }
   legend { padding: 0; margin-bottom: 4px; }
-  .choice { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; margin: 0; cursor: pointer; }
+  .choice { font-weight: 400; display: inline-flex; align-items: center; gap: 6px; min-height: 28px; margin: 0; cursor: pointer; }
   .mark { width: 10px; height: 10px; border-radius: 50%; background: var(--mark); }
-  .message { display: grid; gap: 8px; justify-items: start; padding: 12px; border: 1px solid var(--danger); border-radius: 4px; }
+  .message { display: grid; gap: 8px; justify-items: start; padding: 12px; border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent); border-radius: 8px; background: var(--danger-soft); }
   .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   code { font-family: var(--mono); font-size: 13px; }
 </style>

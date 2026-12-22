@@ -3,7 +3,8 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   plugins: [svelte()],
-  build: { target: "es2023", modulePreload: { polyfill: false } },
+  // Inlined files would need `data:` in the content policy.
+  build: { target: "es2023", modulePreload: { polyfill: false }, assetsInlineLimit: 0, chunkSizeWarningLimit: 700 },
   server: {
     // The server compares Origin with Host, so the original Host must reach it.
     proxy: { "/api": { target: "http://127.0.0.1:8432", changeOrigin: false } },

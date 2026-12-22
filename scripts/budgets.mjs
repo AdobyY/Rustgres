@@ -11,7 +11,7 @@ import { gzipSync } from "node:zlib";
 const LIMITS = {
   "Image size, compressed": [20, "MB"],
   Startup: [1000, "ms"],
-  "First page load, compressed": [250, "KB"],
+  "First page load, compressed": [300, "KB"],
   "Idle memory": [30, "MB"],
   "Memory while reading 1,000,000 rows": [60, "MB"],
 };

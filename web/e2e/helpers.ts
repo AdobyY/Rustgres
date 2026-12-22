@@ -1,0 +1,36 @@
+import type { Page } from "@playwright/test";
+import { expect } from "./fixtures";
+
+export const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
+export const status = (page: Page) => page.getByRole("status", { name: "Tab status" });
+export const cell = (page: Page, name: string) => page.getByRole("gridcell", { name, exact: true });
+export const cells = (page: Page) => page.getByRole("gridcell");
+export const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
+export const treeItem = (page: Page, name: string) => page.getByRole("treeitem", { name, exact: true });
+export const menuItem = (page: Page, name: string) => page.getByRole("menuitem", { name, exact: true });
+
+export async function run(page: Page, sql: string) {
+  // The editor keeps a selection of its own, which it puts back when it gets the focus.
+  await editor(page).press("Control+a");
+  await editor(page).fill(sql);
+  const reply = page.waitForResponse((r) => r.url().endsWith("/run"));
+  await page.keyboard.press("Control+Shift+Enter");
+  await (await reply).finished();
+  await expect(status(page)).toContainText(" ms");
+}
+
+/** Settings are saved after a short pause. */
+export const saved = (page: Page, name: string) =>
+  page.waitForResponse((r) => r.request().method() === "PUT" && r.url().endsWith(`/settings/${name}`) && r.ok());
+
+/** Changes something in Settings and waits until it is kept. */
+export async function setting(page: Page, category: string, change: (dialog: ReturnType<Page["getByRole"]>) => Promise<unknown>) {
+  await page.keyboard.press("Control+,");
+  const dialog = page.getByRole("dialog", { name: "Settings" });
+  await dialog.getByRole("tab", { name: category }).click();
+  const kept = saved(page, "preferences");
+  await change(dialog);
+  await kept;
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+}

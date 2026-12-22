@@ -56,7 +56,7 @@ test("marks the error where it is", async ({ workspace: page }) => {
 test("Escape cancels a running query", async ({ workspace: page }) => {
   await runAll(page, "select pg_sleep(30)");
   await page.keyboard.press("Escape");
-  await expect(page.getByRole("alert")).toContainText("canceling statement");
+  await expect(page.getByRole("alert")).toContainText("statement was cancelled");
 
   await runAll(page, "select pg_sleep(30)");
   await expect(status(page)).toContainText("Running");
@@ -65,7 +65,7 @@ test("Escape cancels a running query", async ({ workspace: page }) => {
   await page.keyboard.press("Escape");
   await expect(status(page)).not.toContainText("Running");
   expect(Date.now() - began).toBeLessThan(2000);
-  await expect(page.getByRole("alert")).toContainText("canceling statement");
+  await expect(page.getByRole("alert")).toContainText("statement was cancelled");
 });
 
 test("an open transaction can be committed or rolled back", async ({ workspace: page, backend }) => {
@@ -73,10 +73,10 @@ test("an open transaction can be committed or rolled back", async ({ workspace: 
   await runAll(page, "begin; insert into t values (1)");
   await expect(status(page)).toContainText("Transaction open");
   await page.getByRole("button", { name: "Commit" }).click();
-  await expect(status(page)).toContainText("Autocommit");
+  await expect(status(page)).toContainText("Auto-commit");
   await runAll(page, "begin; insert into t values (2)");
   await page.getByRole("button", { name: "Roll back" }).click();
-  await expect(status(page)).toContainText("Autocommit");
+  await expect(status(page)).toContainText("Auto-commit");
   expect(await backend.sql("select a from t")).toEqual([["1"]]);
   await runAll(page, "begin; select nope");
   await expect(status(page)).toContainText("Transaction failed");

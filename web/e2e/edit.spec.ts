@@ -10,7 +10,7 @@ const PEOPLE = `create table people(id int primary key, name text, email text, t
 
 async function open(page: Page, backend: Backend, script = PEOPLE, name = "people") {
   await backend.sql(script);
-  await button(page, "Refresh schema").click();
+  await button(page, "Refresh all schemas").click();
   await page.getByRole("treeitem", { name, exact: true }).click();
   await expect(page.getByRole("grid")).toBeVisible();
 }

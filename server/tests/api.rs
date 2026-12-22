@@ -222,6 +222,8 @@ async fn scripts_are_split_for_the_editor() {
     let app = App::new().login().await;
     let r = app.post("/api/split", json!({ "script": "select '😀;'; select 2" })).await.ok();
     assert_eq!(r.json(), json!([{ "start": 0, "end": 12 }, { "start": 14, "end": 22 }]));
+    let r = app.post("/api/split", json!({ "script": "drop table t" })).await.ok();
+    assert_eq!(r.json(), json!([{ "start": 0, "end": 12, "risk": "drop" }]));
 }
 
 #[tokio::test]
@@ -249,13 +251,29 @@ async fn the_catalog_is_served_and_ddl_is_flagged() {
 
         let get =
             async |path: &str| app.get(&format!("/api/connections/{id}/catalog/{path}")).await;
-        assert_eq!(get("schemas").await.json(), json!([{ "name": "public", "system": false }]));
+        assert_eq!(
+            get("schemas").await.json(),
+            json!([{ "name": "public", "system": false, "tables": 1 }])
+        );
         assert!(get("schemas?system=true").await.json().as_array().unwrap().len() > 2);
         let table = get("objects?schema=public").await.json()[0].clone();
         assert_eq!((&table["name"], &table["kind"]), (&json!("orders"), &json!("table")));
         assert_eq!(get("search?q=RDE").await.json()[0], table);
-        let columns = json!([{ "name": "orders", "columns": ["id"] }]);
-        assert_eq!(get("completion?schema=public").await.json(), columns);
+        let columns = json!([{ "name": "id", "typeName": "integer" }]);
+        let tables = json!([{ "name": "orders", "kind": "table", "columns": columns }]);
+        let known = get("completion?schema=public").await.json();
+        assert_eq!((&known["tables"], &known["functions"]), (&tables, &json!([])));
+        let object = get(&format!("object?kind=table&oid={}", table["oid"])).await.ok().json();
+        assert_eq!(object, table);
+        assert_eq!(get("object?kind=table&oid=1").await.status, 404);
+        let drop = format!("statement?action=drop&kind=table&oid={}", table["oid"]);
+        assert_eq!(get(&drop).await.ok().json()["sql"], "DROP TABLE public.orders;");
+        let create = get("statement?action=createTable&kind=schema&name=My").await.ok().json();
+        assert!(create["sql"].as_str().unwrap().starts_with("CREATE TABLE \"My\".new_table"));
+        assert_eq!(get("statement?action=explode&kind=table&oid=1").await.status, 400);
+        assert_eq!(get("schema?name=public").await.ok().json()["name"], "public");
+        assert_eq!(get("schema?name=nope").await.status, 404);
+        assert_eq!(get("diagram?schema=public").await.ok().json()["tables"][0]["name"], "orders");
         let details = get(&format!("details?kind=table&oid={}", table["oid"])).await.ok().json();
         assert_eq!(details["columns"][0]["typeName"], "integer");
         assert_eq!(get("details?kind=table&oid=1").await.status, 404);

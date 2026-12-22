@@ -94,6 +94,7 @@ async fn security_headers_are_always_set() {
         assert!(policy.contains("default-src 'none'"), "{policy}");
         assert!(policy.contains("frame-ancestors 'none'"));
         assert!(!policy.contains("script-src 'self' 'unsafe"));
+        assert!(policy.contains("font-src 'self'; manifest-src 'self'"));
         assert_eq!(r.header("x-content-type-options").as_deref(), Some("nosniff"));
         assert_eq!(r.header("referrer-policy").as_deref(), Some("no-referrer"));
     }

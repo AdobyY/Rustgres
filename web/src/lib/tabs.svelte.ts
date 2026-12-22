@@ -6,6 +6,9 @@ import { app, ask, report } from "./app.svelte";
 import { catalog, type CatalogObject } from "./catalog.svelte";
 import { PAGE, PageCache } from "./grid/pages";
 import { incomplete, saveBlob, saveLink, type Format } from "./export";
+import { history } from "./history.svelte";
+import { layout, setLayout } from "./layout.svelte";
+import { runOptions } from "./preferences.svelte";
 import { hasRows, Table } from "./table.svelte";
 
 const SAVE_DELAY = 500;
@@ -30,13 +33,28 @@ export interface GridTools {
   copy: () => void;
   view: () => void;
   sort: (descending: boolean) => void;
+  copyRow: () => void;
+  focus: () => void;
+  /** Moves so that this row is the first in view. */
+  goTo: (row: number) => void;
 }
+
+export type FilterOp =
+  | "contains" | "startsWith" | "equals" | "notEquals" | "less" | "atMost" | "greater" | "atLeast" | "isNull" | "isNotNull";
+
+/** How a query's result is sorted and filtered. Columns are given by position, because names can repeat. */
+export interface Refinement {
+  sort: { column: number; descending: boolean }[];
+  filters: { column: number; op: FilterOp; value: string | null }[];
+}
+
+/** What a tab shows when it holds neither SQL nor an object. */
+export type View = { kind: "history" } | { kind: "statistics"; sql?: string } | { kind: "diagram"; schema: string };
 
 /** Where the grid was when its tab was left. */
 export interface Place {
   first: number;
   cursor: { row: number; column: number };
-  widths: number[];
 }
 
 /** One statement's rows. */
@@ -61,6 +79,17 @@ export class Result {
   /** Set by the grid that shows this result. */
   grid = $state.raw<GridTools>();
   place?: Place;
+  /** The width of each column, once the grid has measured them. */
+  widths = $state<number[]>([]);
+  /** The most rows the run allowed, if it set a limit. */
+  limit = $state<number>();
+  refinement = $state.raw<Refinement>({ sort: [], filters: [] });
+  /** Why the last attempt to sort or filter failed. */
+  problem = $state<string | null>(null);
+  /** The row at the top of the grid, for the page number. */
+  top = $state(0);
+  /** How many rows fit in the grid. */
+  shown = $state(0);
   readonly pages: PageCache;
   /** Called when the run has sent all it will send of this result. */
   settle = () => {};
@@ -75,6 +104,11 @@ export class Result {
     this.pages.onError = (e) => {
       if (!(e instanceof ApiFail && e.code === "expired")) app.notice = errorText(e);
     };
+  }
+
+  /** Whether the limit cut the result short, as far as is known. */
+  get limited() {
+    return this.limit !== undefined && this.total === this.limit;
   }
 
   /** Whether later pages exist beyond the rows the run sent. */
@@ -166,6 +200,8 @@ export class Tab {
   revision: number;
   tx = $state<Tx>("auto");
   running = $state(false);
+  /** Whether the last run was stopped by the user. */
+  cancelled = $state(false);
   exporting = $state(false);
   /** Whether more of a result is taking a while to load. */
   loading = $state(false);
@@ -174,7 +210,7 @@ export class Tab {
   shown = $state<Result>();
   pane = $state<Pane>("result");
   messages = $state<Message[]>([]);
-  plan = $state.raw<{ text: string; analyzed: boolean } | null>(null);
+  plan = $state.raw<{ text: string; analyzed: boolean; sql: string } | null>(null);
   failure = $state<Message | null>(null);
   /** UTF-16 offset of the error in the editor. */
   errorAt = $state<number | null>(null);
@@ -183,6 +219,7 @@ export class Tab {
   readonly object?: CatalogObject;
   /** Set when that object has rows. */
   readonly table?: Table;
+  readonly view?: View;
   /** Whether a statement changed the schema in a way others cannot see before COMMIT. */
   private schemaChanged = false;
 
@@ -193,7 +230,7 @@ export class Tab {
   private dirtySince = 0;
   private saveFailed = false;
 
-  constructor(saved: { id: string; connectionId: string; title: string; sql: string; revision: number; tx?: Tx; object?: CatalogObject }) {
+  constructor(saved: { id: string; connectionId: string; title: string; sql: string; revision: number; tx?: Tx; object?: CatalogObject; view?: View }) {
     this.id = saved.id;
     this.connectionId = saved.connectionId;
     this.title = saved.title;
@@ -201,6 +238,7 @@ export class Tab {
     this.revision = saved.revision;
     this.tx = saved.tx ?? "auto";
     this.object = saved.object;
+    this.view = saved.view;
     if (saved.object && hasRows(saved.object)) this.table = new Table(() => this, saved.object);
   }
 
@@ -241,9 +279,19 @@ export class Tab {
     this.replaced++;
   }
 
-  /** Whether the tab exists only here. */
+  /** Whether the tab holds SQL. Other tabs exist only in the browser. */
+  get isEditor() {
+    return !this.object && !this.view;
+  }
+
+  /** Whether the server does not have the tab as it is here. */
   get unsaved() {
-    return this.dirty || !!this.object;
+    return this.dirty || !this.isEditor;
+  }
+
+  rename(title: string) {
+    this.title = title;
+    this.edit(this.sql);
   }
 
   /** Stops saving, before the tab is deleted. */
@@ -273,7 +321,7 @@ export class Tab {
 
   private async send(keepalive: boolean) {
     const { connectionId, title, sql, revision } = this;
-    const position = tabs.list.filter((tab) => !tab.object).indexOf(this);
+    const position = tabs.list.filter((tab) => tab.isEditor).indexOf(this);
     try {
       const body = { connectionId, title, sql, position, revision };
       const options = { keepalive: keepalive && sql.length < KEEPALIVE_LIMIT };
@@ -294,9 +342,9 @@ export class Tab {
   }
 
   /** Runs `script`. `base` is where it starts in the editor, or null when it did not come from there. */
-  async run(script: string, base: number | null = null) {
+  async run(script: string, base: number | null = null, options = runOptions()) {
     if (this.running || !script.trim()) return;
-    await this.execute("run", { script }, base);
+    await this.execute("run", { script, options }, base);
   }
 
   /** Loads a table's rows. */
@@ -305,8 +353,9 @@ export class Tab {
   }
 
   private async execute(action: "run" | "table", body: object, base: number | null) {
-    const hadTransaction = this.tx !== "auto";
+    if (tabs.active === this && this.isEditor && !layout.results) setLayout({ results: true });
     this.running = true;
+    this.cancelled = false;
     this.results = [];
     this.shown = undefined;
     this.plan = null;
@@ -320,12 +369,10 @@ export class Tab {
     let drawn = 0;
     let elapsed = 0;
     const fail = (error: PgFail) => {
-      let text = error.message;
-      if (error.kind === "connection" && hadTransaction) text += " The open transaction was lost.";
+      const text = this.explained(error);
       this.failure = { kind: "error", text, error };
       this.messages.push(this.failure);
       if (error.position !== null && base !== null) this.errorAt = base + error.position;
-      if (error.kind === "connection") this.tx = "auto";
       this.pane = "messages";
     };
     try {
@@ -358,6 +405,7 @@ export class Tab {
             // An editable table's last column holds the version of each row, which is not shown.
             result.columns = this.table?.editable ? event.columns.slice(0, -1) : event.columns;
             result.resultId = event.resultId;
+            result.limit = event.limit;
             this.shown = result;
             this.pane = "result";
             drawn = 0;
@@ -374,6 +422,8 @@ export class Tab {
           case "failed":
             result?.draw(rows);
             fail(event.error);
+            this.cancelled = event.error.kind === "cancelled";
+            this.ms = elapsed + event.ms;
             break;
           case "tx":
             this.tx = event.state;
@@ -393,24 +443,68 @@ export class Tab {
         this.schemaChanged = false;
         if (this.connectionId === app.connectionId) void catalog.refresh();
       }
+      if (action === "run") history.changed();
+    }
+  }
+
+  /** An error's text. A lost connection takes an open transaction with it. */
+  private explained(error: PgFail): string {
+    if (error.kind !== "connection" || this.tx === "auto") return error.message;
+    this.tx = "auto";
+    return `${error.message} The open transaction was lost.`;
+  }
+
+  /** Runs a result's query again, sorted and filtered. When that fails, the rows stay as they were. */
+  async refine(old: Result, how: Refinement) {
+    if (this.running) return;
+    this.running = true;
+    this.cancelled = false;
+    old.problem = null;
+    const rows: Cell[][] = [];
+    const fresh = new Result(old.sql, this);
+    fresh.refinement = how;
+    fresh.widths = [...old.widths];
+    try {
+      const body = { connectionId: this.connectionId, statement: old.sql, ...how, options: runOptions() };
+      const reply = await request("POST", `/tabs/${this.id}/refine`, body);
+      for await (const event of readEvents(reply)) {
+        if (Array.isArray(event)) rows.push(event);
+        else if (event.type === "columns") {
+          Object.assign(fresh, { columns: event.columns, resultId: event.resultId, limit: event.limit });
+        } else if (event.type === "done") {
+          fresh.finish(rows, event.end, event.rows, event.ms, event.open);
+          this.results[this.results.indexOf(old)] = fresh;
+          this.shown = fresh;
+          this.ms = event.ms;
+        } else if (event.type === "failed") {
+          this.cancelled = event.error.kind === "cancelled";
+          old.problem = this.explained(event.error);
+        } else if (event.type === "tx") this.tx = event.state;
+      }
+    } catch (e) {
+      old.problem = e instanceof ApiFail && e.pg ? this.explained(e.pg) : errorText(e);
+    } finally {
+      this.running = false;
     }
   }
 
   /** Shows the plan of one statement. `base` is where it starts in the editor. */
   async explain(statement: string, base: number, analyze: boolean) {
     if (this.running) return;
+    if (!layout.results) setLayout({ results: true });
     this.running = true;
+    this.cancelled = false;
     this.failure = null;
     this.errorAt = null;
     this.messages = [];
     try {
-      const body = { connectionId: this.connectionId, statement, analyze };
+      const body = { connectionId: this.connectionId, statement, analyze, options: runOptions() };
       const { plan } = await api<{ plan: string }>("POST", `/tabs/${this.id}/explain`, body);
-      this.plan = { text: plan, analyzed: analyze };
+      this.plan = { text: plan, analyzed: analyze, sql: statement };
       this.pane = "plan";
     } catch (e) {
       const error = e instanceof ApiFail ? e.pg : null;
-      this.failure = { kind: "error", text: errorText(e), error: error ?? undefined };
+      this.failure = { kind: "error", text: error ? this.explained(error) : errorText(e), error: error ?? undefined };
       this.messages.push(this.failure);
       if (error && error.position !== null) this.errorAt = base + error.position;
       this.pane = "messages";
@@ -538,17 +632,40 @@ class Tabs {
     this.list.push(tab);
     const added = this.list.at(-1)!;
     this.select(added);
-    if (!added.object) added.edit(added.sql);
+    if (added.isEditor) added.edit(added.sql);
     return added;
   }
 
   /** Shows an object from the schema tree, in its own tab. */
-  openObject(object: CatalogObject) {
+  openObject(object: CatalogObject): Tab {
     const same = (tab: Tab) => tab.object?.oid === object.oid && tab.object.kind === object.kind;
     const open = this.visible.find(same);
-    if (open) return this.select(open);
-    this.add(
+    if (open) {
+      this.select(open);
+      return open;
+    }
+    return this.add(
       new Tab({ id: crypto.randomUUID(), connectionId: app.connectionId!, title: object.name, sql: "", revision: 0, object }),
+    );
+  }
+
+  /** The tabs that show one object. */
+  showing(oid: number, kind: string) {
+    return this.visible.filter((tab) => tab.object?.oid === oid && tab.object.kind === kind);
+  }
+
+  /** Shows a history, statistics or diagram tab. The one that is open already is used again. */
+  openView(view: View) {
+    const key = (v: View) => (v.kind === "diagram" ? `${v.kind} ${v.schema}` : v.kind);
+    const open = this.visible.find((tab) => tab.view && key(tab.view) === key(view));
+    if (open && !("sql" in view)) return this.select(open);
+    if (open) this.list = this.list.filter((tab) => tab !== open);
+    const title = { history: "History", statistics: "Statistics", diagram: "" }[view.kind];
+    this.add(
+      new Tab({
+        id: crypto.randomUUID(), connectionId: app.connectionId!, sql: "", revision: 0, view,
+        title: title || `${(view as { schema: string }).schema} diagram`,
+      }),
     );
   }
 
@@ -616,9 +733,15 @@ class Tabs {
 
 export const tabs = new Tabs();
 
+export type Risk = "drop" | "truncate" | "delete" | "update";
+
+/** Where each statement of a script is, and what it could destroy. */
+export const split = (script: string) =>
+  api<{ start: number; end: number; risk?: Risk }[]>("POST", "/split", { script });
+
 /** The statement at `cursor`, or the nearest one before it. */
 export async function statementAt(script: string, cursor: number) {
-  const ranges = await api<{ start: number; end: number }[]>("POST", "/split", { script });
+  const ranges = await split(script);
   return ranges.findLast((range) => range.start <= cursor) ?? ranges[0];
 }
 

@@ -13,10 +13,11 @@
     left: number;
     top: number;
     width: number;
+    height: number;
     /** `value` is `undefined` when nothing changed. */
     done: (value: string | undefined, move: "down" | "right" | "left" | "stay") => void;
   }
-  let { value, typed, left, top, width, done }: Props = $props();
+  let { value, typed, left, top, width, height, done }: Props = $props();
 
   let area: HTMLTextAreaElement;
   // svelte-ignore state_referenced_locally
@@ -62,6 +63,7 @@
   rows="1"
   style:left="{left}px"
   style:top="{top}px"
+  style:height={large ? undefined : `${height}px`}
   style:width="{large ? Math.max(width, 420) : Math.max(width, 120)}px"
   oninput={() => (touched = true)}
   onkeydown={keys}
@@ -70,7 +72,7 @@
 ></textarea>
 
 <style>
-  textarea { position: absolute; z-index: 1; height: 28px; min-height: 28px; padding: 3px 7px; border: 2px solid var(--accent); border-radius: 0; background: var(--bg); font: 13px/18px var(--mono); resize: none; overflow: hidden; }
-  textarea.large { height: 150px; overflow: auto; }
+  textarea { position: absolute; z-index: 1; min-height: 0; padding: 2px 8px; border: 2px solid var(--accent); border-radius: 4px; background: var(--bg); font: 12px/20px var(--mono); resize: none; overflow: hidden; }
+  textarea.large { height: 150px; overflow: auto; box-shadow: var(--shadow); }
   textarea:focus { outline: none; }
 </style>

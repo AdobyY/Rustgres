@@ -1,4 +1,5 @@
 import type { Cell } from "../api";
+import type { Preferences } from "../options";
 
 const NUMERIC = new Set(["int2", "int4", "int8", "numeric", "float4", "float8", "oid", "money"]);
 
@@ -6,6 +7,19 @@ export const isNumeric = (typeName: string) => NUMERIC.has(typeName);
 
 export const cellText = (cell: Cell): string =>
   cell === null ? "" : typeof cell === "string" ? cell : cell.short;
+
+/** What the grid shows for a value, as the settings ask. The value itself never changes. */
+export function displayText(cell: Cell, typeName: string, how: Pick<Preferences, "nullText" | "booleans" | "groupDigits">): string {
+  if (cell === null) return how.nullText;
+  const text = cellText(cell);
+  if (how.booleans === "words" && typeName === "bool") return text === "t" ? "true" : "false";
+  if (how.groupDigits && typeName !== "oid" && isNumeric(typeName)) {
+    // Only plain numbers. Exponents, NaN and money stay as they are.
+    const [, whole, rest] = /^(-?\d+)(\.\d+)?$/.exec(text) ?? [];
+    if (whole) return whole.replace(/\B(?=(\d{3})+$)/g, ",") + (rest ?? "");
+  }
+  return text;
+}
 
 /** Tab-separated text, as spreadsheets read it. */
 export function toTsv(rows: Cell[][]): string {

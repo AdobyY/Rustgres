@@ -1,4 +1,4 @@
-import { type SQLNamespace } from "@codemirror/lang-sql";
+import type { Known } from "./completion";
 import { api, ApiFail, errorText } from "./api";
 
 export interface CatalogObject {
@@ -10,6 +10,8 @@ export interface CatalogObject {
   parent?: number;
   /** What tells functions with the same name apart. */
   arguments?: string;
+  /** About how many rows it has, once Postgres has counted. */
+  estimate?: number;
 }
 
 export interface TreeRow {
@@ -23,6 +25,12 @@ export interface TreeRow {
   schema: string;
   /** Muted text after the label. */
   note?: string;
+  /** Muted text at the end of the row: a number of tables or rows. */
+  count?: string;
+  /** Whether this row is being read again. */
+  busy?: boolean;
+  /** Why reading this row failed. */
+  error?: string;
 }
 
 const GROUPS: [name: string, kinds: string[]][] = [
@@ -36,7 +44,14 @@ const GROUPS: [name: string, kinds: string[]][] = [
 
 export const objectKey = (object: CatalogObject) => `o:${object.kind}:${object.oid}`;
 const schemaKey = (name: string) => `s:${name}`;
+
+const COMPACT = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+/** Such as `48.2K`. */
+export const compact = (count: number) => COMPACT.format(count);
+
 const groupKey = (schema: string, group: string) => `g:${group}:${schema}`;
+
+type Get = <T>(path: string, query: Record<string, unknown>) => Promise<T>;
 
 class Catalog {
   /** Changes when the schema may have changed, so that open details load again. */
@@ -46,26 +61,35 @@ class Catalog {
   loading = $state(false);
   error = $state<string | null>(null);
   private connectionId: string | null = null;
-  private schemas = $state.raw<{ name: string; system: boolean }[]>([]);
+  schemas = $state.raw<{ name: string; system: boolean; tables: number }[]>([]);
   private objects = $state.raw<Record<string, CatalogObject[]>>({});
   private open = $state.raw<ReadonlySet<string>>(new Set());
   private found = $state.raw<CatalogObject[] | null>(null);
-  /** Tables and columns for completion, by schema. */
-  private known = $state.raw<Record<string, Record<string, string[]>>>({});
+  /** What completion offers, by schema. */
+  known = $state.raw<Record<string, Known>>({});
+  /** Rows that are being read again, and those where that failed. */
+  private busy = $state.raw<ReadonlySet<string>>(new Set());
+  private failed = $state.raw<Readonly<Record<string, string>>>({});
   private asked = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | undefined;
 
+  /** The connection's own default schema. */
+  private home: string | null = null;
+
   /** Starts over for another connection. */
-  use(connectionId: string | null) {
+  use(connectionId: string | null, home: string | null = null) {
     if (connectionId === this.connectionId) return;
     this.connectionId = connectionId;
+    this.home = home;
     this.schemas = [];
     this.objects = {};
     this.found = null;
     this.filter = "";
     this.error = null;
-    this.open = new Set([schemaKey("public"), groupKey("public", "Tables")]);
+    const first = home ?? "public";
+    this.open = new Set([schemaKey(first), groupKey(first, "Tables")]);
     this.known = {};
+    this.failed = {};
     this.asked.clear();
     if (connectionId) void this.refresh();
   }
@@ -77,6 +101,7 @@ class Catalog {
     const turn = ++this.refreshes;
     this.asked.clear();
     this.complete("public");
+    if (this.home) this.complete(this.home);
     this.version++;
     await this.attempt(async (get) => {
       const schemas = await get<typeof this.schemas>("schemas", { system: this.system });
@@ -87,10 +112,71 @@ class Catalog {
       return () => {
         if (turn !== this.refreshes) return;
         this.schemas = schemas;
+        this.failed = {};
         this.objects = Object.fromEntries(names.map((name, i) => [name, lists[i]!]));
       };
     });
     if (this.filter) this.find();
+  }
+
+  /** Reads one schema again, and nothing else. */
+  refreshSchema(schema: string) {
+    this.asked.delete(schema);
+    this.complete(schema);
+    return this.reread(schemaKey(schema), async (get) => {
+      const [objects, schemas] = await Promise.all([
+        get<CatalogObject[]>("objects", { schema }),
+        get<typeof this.schemas>("schemas", { system: this.system }),
+      ]);
+      return () => {
+        this.schemas = schemas;
+        this.objects = { ...this.objects, [schema]: objects };
+      };
+    });
+  }
+
+  /** Reads one object again: its estimate, and what an open tab shows of it. */
+  refreshObject(object: CatalogObject) {
+    const { schema, kind, oid } = object;
+    this.asked.delete(schema);
+    this.complete(schema);
+    return this.reread(objectKey(object), async (get) => {
+      const fresh = await get<CatalogObject>("object", { kind, oid });
+      return () => {
+        this.version++;
+        const swap = (list: CatalogObject[]) => list.map((o) => (o.oid === oid && o.kind === kind ? { ...o, ...fresh } : o));
+        if (this.objects[schema]) this.objects = { ...this.objects, [schema]: swap(this.objects[schema]) };
+        if (this.found) this.found = swap(this.found);
+      };
+    });
+  }
+
+  /** Closes every schema and group. */
+  collapse() {
+    this.open = new Set();
+  }
+
+  /** Reads part of the tree again, and shows on its row how that goes. */
+  private async reread(key: string, work: (get: Get) => Promise<() => void>) {
+    const id = this.connectionId;
+    this.busy = new Set([...this.busy, key]);
+    const { [key]: _, ...failed } = this.failed;
+    this.failed = failed;
+    try {
+      const keep = await work(this.getter(id));
+      if (id === this.connectionId) keep();
+    } catch (e) {
+      if (id === this.connectionId) this.failed = { ...this.failed, [key]: errorText(e) };
+    } finally {
+      this.busy = new Set([...this.busy].filter((other) => other !== key));
+    }
+  }
+
+  private getter(id: string | null): Get {
+    return (path, query) => {
+      const text = new URLSearchParams(Object.entries(query).map(([k, v]) => [k, String(v)]));
+      return api("GET", `/connections/${id}/catalog/${path}?${text}`);
+    };
   }
 
   showSystem(system: boolean) {
@@ -134,15 +220,12 @@ class Catalog {
 
   /** Loads something and keeps it, unless the connection changed meanwhile. */
   private async attempt(
-    work: (get: <T>(path: string, query: Record<string, unknown>) => Promise<T>) => Promise<() => void>,
+    work: (get: Get) => Promise<() => void>,
   ) {
     const id = this.connectionId;
     this.loading = true;
     try {
-      const keep = await work((path, query) => {
-        const text = new URLSearchParams(Object.entries(query).map(([k, v]) => [k, String(v)]));
-        return api("GET", `/connections/${id}/catalog/${path}?${text}`);
-      });
+      const keep = await work(this.getter(id));
       if (id !== this.connectionId) return;
       keep();
       this.error = null;
@@ -165,16 +248,23 @@ class Catalog {
         object,
         schema: object.schema,
         note: object.schema + (object.arguments ? ` (${object.arguments})` : ""),
+        ...this.state(objectKey(object), object.estimate),
       }));
     }
     const rows: TreeRow[] = [];
-    for (const { name: schema } of this.schemas) {
-      const open = this.open.has(schemaKey(schema));
-      rows.push({ key: schemaKey(schema), depth: 0, label: schema, kind: "schema", schema, open });
+    for (const { name: schema, tables } of this.schemas) {
+      const key = schemaKey(schema);
+      const open = this.open.has(key);
+      rows.push({ key, depth: 0, label: schema, kind: "schema", schema, open, ...this.state(key, tables || undefined) });
       if (open) this.addObjects(rows, schema);
     }
     return rows;
   });
+
+  /** What the end of a row says. */
+  private state(key: string, count?: number) {
+    return { busy: this.busy.has(key), error: this.failed[key], count: count === undefined ? undefined : compact(count) };
+  }
 
   private addObjects(rows: TreeRow[], schema: string) {
     const objects = this.objects[schema];
@@ -193,7 +283,7 @@ class Catalog {
       const key = objectKey(object);
       const open = inside && this.open.has(key);
       const note = object.arguments === undefined ? undefined : `(${object.arguments})`;
-      rows.push({ key, depth, label: object.name, kind: "object", object, schema, open, note });
+      rows.push({ key, depth, label: object.name, kind: "object", object, schema, open, note, ...this.state(key, object.estimate) });
       if (open) for (const partition of inside) add(partition, depth + 1);
     };
     for (const [group, kinds] of GROUPS) {
@@ -203,22 +293,21 @@ class Catalog {
       if (!members.length) continue;
       const key = groupKey(schema, group);
       const open = this.open.has(key);
-      const note = members.length.toLocaleString("en");
-      rows.push({ key, depth: 1, label: group, kind: "group", schema, open, note });
+      const count = members.length.toLocaleString("en");
+      rows.push({ key, depth: 1, label: group, kind: "group", schema, open, count });
       if (open) for (const object of members) add(object, 2);
     }
   }
 
-  /** Loads a schema's tables and columns for completion. */
+  /** Loads a schema's tables, columns and functions for completion. */
   complete(schema: string) {
     const id = this.connectionId;
     if (!id || this.asked.has(schema)) return;
     this.asked.add(schema);
     const query = new URLSearchParams({ schema });
-    api<{ name: string; columns: string[] }[]>("GET", `/connections/${id}/catalog/completion?${query}`).then(
-      (tables) => {
-        if (id !== this.connectionId) return;
-        this.known = { ...this.known, [schema]: Object.fromEntries(tables.map((t) => [t.name, t.columns])) };
+    api<Known>("GET", `/connections/${id}/catalog/completion?${query}`).then(
+      (known) => {
+        if (id === this.connectionId) this.known = { ...this.known, [schema]: known };
       },
       // The tree reports connection problems. Completion only does without.
       () => this.asked.delete(schema),
@@ -230,20 +319,6 @@ class Catalog {
     for (const { name } of this.schemas) {
       if (!this.asked.has(name) && text.includes(`${name}.`)) this.complete(name);
     }
-  }
-
-  namespace: SQLNamespace = $derived(
-    Object.fromEntries(this.schemas.map(({ name }) => [name, this.known[name] ?? {}])),
-  );
-
-  /** Columns of the tables that `text` mentions, so they complete without an alias. */
-  columnsIn(text: string): { column: string; table: string }[] {
-    const words = new Set(text.match(/[\p{L}_][\p{L}\p{N}_$]*/gu));
-    return Object.values(this.known).flatMap((tables) =>
-      Object.entries(tables)
-        .filter(([table]) => words.has(table))
-        .flatMap(([table, columns]) => columns.map((column) => ({ column, table }))),
-    );
   }
 }
 

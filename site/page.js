@@ -2,10 +2,10 @@ const $ = (id) => document.getElementById(id);
 
 // The example builds the same statements as server/src/pg/edit.rs.
 const ROWS = [
-  { id: "1", name: "Mechanical keyboard", price: "129.00" },
-  { id: "2", name: "Standing desk", price: "449.50" },
-  { id: "3", name: "Desk lamp", price: "39.90" },
-  { id: "4", name: "Laptop stand", price: "51.25" },
+  { id: "1", name: "Sage notebook", price: "12.90" },
+  { id: "2", name: "Linen desk lamp", price: "64.50" },
+  { id: "3", name: "Clay planter", price: "39.90" },
+  { id: "4", name: "Oat grinder", price: "51.25" },
 ];
 const literal = (text) => {
   const doubled = text.replaceAll("'", "''");
@@ -62,6 +62,23 @@ $("reset").addEventListener("click", () => {
 // Start with one change, so that the example explains itself.
 rows[2].input.value = "34.90";
 show();
+
+const SHOTS = {
+  diagram: "Seven tables of a shop, joined by lines that show their foreign keys",
+  history: "A list of statements that ran, each with its result, time, duration and row count",
+  statistics: "A table of queries with their fastest, average and slowest run, and the last runs of one of them",
+  menu: "The menu of a table, with View data, Edit data, Generate SELECT and Drop table",
+  settings: "The settings of the editor: font size, font, tab size, wrapping, suggestions and keywords",
+};
+for (const button of document.querySelectorAll("[data-shot]")) {
+  button.addEventListener("click", () => {
+    const name = button.dataset.shot;
+    for (const other of document.querySelectorAll("[data-shot]")) other.setAttribute("aria-pressed", other === button);
+    $("shot-dark").srcset = `images/${name}-dark.png`;
+    $("shot").src = `images/${name}-light.png`;
+    $("shot").alt = SHOTS[name];
+  });
+}
 
 $("play").addEventListener("click", () => {
   const film = $("film");

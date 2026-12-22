@@ -1,6 +1,10 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
 import { expect, login, test } from "./fixtures";
+import { button, menuItem, run, treeItem } from "./helpers";
+
+// Colours are measured once nothing fades in any more.
+test.use({ contextOptions: { reducedMotion: "reduce" } });
 
 async function check(page: Page, screen: string) {
   const { violations } = await new AxeBuilder({ page }).analyze();
@@ -57,5 +61,66 @@ for (const theme of ["dark", "light"] as const) {
     await page.keyboard.press("Control+k");
     await expect(page.getByRole("listbox")).toBeVisible();
     await check(page, "palette");
+  });
+
+  test(`the other screens have none either in the ${theme} theme`, async ({ page, backend }) => {
+    test.setTimeout(60_000);
+    await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+    await backend.sql("create table a(id int primary key); create table b(id int primary key, a int references a)");
+    await backend.connect();
+    await login(page);
+    await expect(treeItem(page, "public")).toBeVisible();
+    await run(page, "select 1 as n, true as b");
+    await run(page, "select 1 as n, true as b");
+    await button(page, "Filter").click();
+    await page.getByRole("gridcell").first().click({ button: "right" });
+    await expect(page.getByRole("menu")).toBeVisible();
+    await check(page, "results with filters and a menu");
+    await page.keyboard.press("Escape");
+    await run(page, "select nope");
+    await page.getByRole("tab", { name: "History" }).click();
+    await expect(page.getByRole("list", { name: "Recent statements" }).getByRole("listitem")).toHaveCount(3);
+    await button(page, "Open the full history").click();
+    await expect(page.getByRole("region", { name: "History" }).getByRole("listitem")).toHaveCount(3);
+    await check(page, "history");
+    await button(page, "Clear history").click();
+    await check(page, "question");
+    await button(page, "Cancel").click();
+
+    await page.getByRole("tab", { name: "query1" }).click();
+    await page.keyboard.press("Control+s");
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await check(page, "save dialog");
+    await page.getByRole("dialog").getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByRole("tab", { name: "Saved" }).click();
+    await expect(page.getByRole("region", { name: "Saved queries" }).getByRole("listitem")).toHaveCount(1);
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type("query statistics");
+    await page.keyboard.press("Enter");
+    await page.getByRole("region", { name: "Statistics" }).getByRole("row", { name: /true as b/ }).getByRole("button").click();
+    await expect(page.getByRole("region", { name: "Runs" }).getByRole("listitem")).toHaveCount(2);
+    await check(page, "saved queries and statistics");
+
+    await page.getByRole("tab", { name: "Explorer" }).click();
+    await treeItem(page, "public").click({ button: "right" });
+    await menuItem(page, "Open diagram").click();
+    await expect(page.getByRole("region", { name: "Diagram" }).getByRole("group")).toHaveCount(2);
+    await check(page, "diagram");
+    await button(page, "Choose tables").click();
+    await check(page, "tables of the diagram");
+    await page.keyboard.press("Escape");
+
+    await page.keyboard.press("Control+,");
+    const settings = page.getByRole("dialog", { name: "Settings" });
+    for (const name of ["General", "Editor", "Execution", "Results", "Connections", "Shortcuts"]) {
+      await settings.getByRole("tab", { name }).click();
+      await check(page, `settings: ${name}`);
+    }
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type("manage connections");
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("heading", { name: "Connections" })).toBeVisible();
+    await check(page, "connections");
   });
 }

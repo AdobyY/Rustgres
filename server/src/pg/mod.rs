@@ -1,8 +1,11 @@
 pub mod catalog;
 pub mod connect;
 mod ddl;
+pub mod diagram;
 pub mod edit;
 pub mod event;
 pub mod export;
+pub mod refine;
 pub mod registry;
 pub mod session;
+pub mod template;

@@ -1,52 +1,54 @@
 <script lang="ts">
   import { currentConnection, report } from "../lib/app.svelte";
+  import { preferences } from "../lib/preferences.svelte";
+  import { cursor } from "../lib/run.svelte";
   import type { Tab } from "../lib/tabs.svelte";
 
   let { tab }: { tab: Tab } = $props();
 
-  const readOnly = $derived(currentConnection()?.readOnly);
+  const connection = $derived(currentConnection());
+  const result = $derived(tab.pane === "result" ? tab.shown : undefined);
   const rows = $derived.by(() => {
-    const result = tab.pane === "result" ? tab.shown : undefined;
     if (!result) return "";
     const known = result.total ?? result.known;
     const more = result.total === undefined && result.end !== "all" ? "+" : "";
     return `${known.toLocaleString("en")}${more} ${known === 1 && !more ? "row" : "rows"}`;
   });
-  const canGoToEnd = $derived(tab.pane === "result" && tab.shown?.total === undefined && tab.shown?.canPage && !tab.shown.expired);
+  const state = $derived(tab.running ? "Running…" : tab.exporting ? "Exporting…" : tab.loading ? "Loading…" : "");
   const parts = $derived([
-    tab.running ? "Running…" : tab.exporting ? "Exporting…" : tab.loading ? "Loading…" : rows,
+    state || (tab.cancelled ? "Cancelled" : rows),
+    !state && !tab.cancelled && result?.limited ? `limited to ${result.limit!.toLocaleString("en")}` : "",
     !tab.running && tab.ms !== undefined ? `${tab.ms.toLocaleString("en")} ms` : "",
-    { auto: "Autocommit", open: "Transaction open", failed: "Transaction failed" }[tab.tx],
-    readOnly ? "Read-only" : "",
+    { auto: preferences.autocommit ? "Auto-commit" : "Manual commit", open: "Transaction open", failed: "Transaction failed" }[tab.tx],
+    connection?.readOnly ? "Read-only" : "",
   ]);
 </script>
 
 <footer>
-  <span role="status" aria-label="Tab status" class={{ warning: tab.tx !== "auto" }}>
-    {parts.filter(Boolean).join(" · ")}
-  </span>
-  {#if tab.running || tab.exporting || tab.loading}
-    <button onclick={() => report(tab.cancel())}>Cancel <kbd>Esc</kbd></button>
+  {#if tab.view}
+    <span class="muted">{connection?.name}</span>
   {:else}
-    {#if canGoToEnd}
-      <button onclick={() => report(tab.shown!.grid?.goToEnd() ?? Promise.resolve())}>Go to end</button>
-    {/if}
-    {#if tab.pane === "result" && tab.shown?.end}
-      <button onclick={() => report(tab.export("csv"))}>Export CSV</button>
-      <button onclick={() => report(tab.export("json"))}>Export JSON</button>
-    {/if}
-    {#if tab.tx === "open"}
-      <button onclick={() => report(tab.run("commit"))}>Commit</button>
-    {/if}
-    {#if tab.tx !== "auto"}
-      <button onclick={() => report(tab.run("rollback"))}>Roll back</button>
-    {/if}
+    <span role="status" aria-label="Tab status" class={{ warning: tab.tx !== "auto" }}>
+      {parts.filter(Boolean).join(" · ")}
+    </span>
+    {#if state}<button onclick={() => report(tab.cancel())}>Stop <kbd>Esc</kbd></button>{/if}
+  {/if}
+  <span class="space"></span>
+  {#if connection}
+    <span class="muted place">{connection.user}@{connection.host}:{connection.port}/{connection.database}</span>
+  {/if}
+  {#if tab.isEditor}
+    <span class="muted numeric">
+      Ln {cursor.line}, Col {cursor.column}{cursor.selected ? ` (${cursor.selected.toLocaleString("en")} selected)` : ""}
+    </span>
   {/if}
 </footer>
 
 <style>
-  footer { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; border-top: 1px solid var(--border); background: var(--surface); font-size: 13px; }
+  footer { display: flex; align-items: center; gap: 14px; min-width: 0; height: 28px; padding: 0 12px; border-top: 1px solid var(--border); background: var(--chrome); font-size: 12px; white-space: nowrap; }
   .warning { color: var(--warning-text); }
-  button { min-height: 24px; padding: 0 8px; }
-  kbd { font: 12px var(--mono); color: var(--muted); }
+  .space { flex: 1; }
+  .place { overflow: hidden; text-overflow: ellipsis; }
+  button { min-height: 20px; padding: 0 8px; font-size: 12px; }
+  @media (max-width: 760px) { .place { display: none; } }
 </style>

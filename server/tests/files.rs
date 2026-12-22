@@ -24,3 +24,27 @@ async fn interface_is_served_with_compression_and_caching() {
     assert_eq!(app.get("/assets/missing.js").await.status, 404);
     assert_eq!(app.get("/../Cargo.toml").await.ok().body, page.body);
 }
+
+#[tokio::test]
+async fn fonts_and_icons_are_served_with_their_types() {
+    let app = App::new();
+    let html = String::from_utf8(app.get("/").await.ok().body).unwrap();
+    let style = html.split('"').find(|part| part.ends_with(".css")).unwrap().to_owned();
+    let style = String::from_utf8(app.get(&style).await.ok().body).unwrap();
+    let font = style.split(['(', ')']).find(|part| part.ends_with(".woff2")).unwrap();
+    let font = app.get(font).await.ok();
+    assert_eq!(font.header("content-type").as_deref(), Some("font/woff2"));
+    assert!(font.header("cache-control").unwrap().contains("immutable"));
+
+    for (path, kind) in [
+        ("/manifest.webmanifest", "application/manifest+json"),
+        ("/icon-512.png", "image/png"),
+        ("/licenses.txt", "text/plain; charset=utf-8"),
+    ] {
+        assert_eq!(
+            app.get(path).await.ok().header("content-type").as_deref(),
+            Some(kind),
+            "{path}"
+        );
+    }
+}

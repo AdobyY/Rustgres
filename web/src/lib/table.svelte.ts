@@ -19,6 +19,8 @@ export const hasRows = (object: CatalogObject) => ROWS.includes(object.kind);
 /** The rows of one table, with changes that are not yet written. */
 export class Table {
   view = $state<"data" | "details">("data");
+  /** Set when the user asked to edit, which can only be answered once the rows are there. */
+  wantsEditing = $state(false);
   meta = $state.raw<TableMeta>();
   editable = $state(false);
   /** Why rows cannot be edited. */

@@ -122,7 +122,7 @@ test("pane sizes are kept", async ({ workspace: page }) => {
   await page.waitForTimeout(800);
   await page.reload();
   await expect(divider).toHaveAttribute("aria-valuenow", width!);
-  expect(Number(width)).toBe(360);
+  expect(Number(width)).toBe(380);
 });
 
 test("commands that open another list keep it open", async ({ workspace: page }) => {

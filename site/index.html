@@ -3,24 +3,37 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rustgres: a small, fast Postgres IDE</title>
-<meta name="description" content="A Postgres IDE in a 3.4 MB Docker image. Browse, query and edit your databases in the browser.">
-<meta property="og:title" content="Rustgres: a small, fast Postgres IDE">
-<meta property="og:description" content="A Postgres IDE in a 3.4 MB Docker image. Browse, query and edit your databases in the browser.">
+<title>Rustgres: a calmer place for PostgreSQL</title>
+<meta name="description" content="Rustgres is a small PostgreSQL workspace for your browser. Write queries, edit rows and see how your tables connect, from one 4 MB Docker image.">
+<link rel="canonical" href="https://ricardojvsoares.github.io/Rustgres/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Rustgres">
+<meta property="og:title" content="A calmer place for PostgreSQL">
+<meta property="og:description" content="Write queries, edit rows and see how your tables connect, from one 4 MB Docker image.">
 <meta property="og:image" content="https://ricardojvsoares.github.io/Rustgres/images/social.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The Rustgres logo beside its query editor and results">
 <meta property="og:url" content="https://ricardojvsoares.github.io/Rustgres/">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="color-scheme" content="dark light">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f3f1ea" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1e1d1a" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="favicon.svg">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
 <script src="page.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="bar wrap">
-  <strong>Rustgres</strong>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo-dark.svg">
+    <img class="logo" src="logo.svg" width="462" height="176" alt="Rustgres">
+  </picture>
   <nav aria-label="Main">
-    <a href="#try">Try it</a>
+    <a href="#look">Look around</a>
     <a href="#limits">Limits</a>
     <a href="https://github.com/ricardojvsoares/Rustgres">GitHub</a>
   </nav>
@@ -28,34 +41,26 @@
 
 <main id="main">
   <section class="opening wrap">
-    <h1>A Postgres IDE that stays small</h1>
-    <p class="lead">Start one container, open your browser, and work on your databases.</p>
-    <p class="actions">
-      <a class="button" href="#start">Get the command</a>
-      <a href="https://github.com/ricardojvsoares/Rustgres">Read the source</a>
-    </p>
+    <h1>A calmer place for PostgreSQL.</h1>
+    <div class="offer">
+      <p>Write queries, edit rows and see how your tables connect. Start one small container and open your browser.</p>
+      <p class="actions">
+        <a class="button" href="#start">Get the command</a>
+        <a href="https://github.com/ricardojvsoares/Rustgres">Read the source</a>
+      </p>
+    </div>
     <picture>
-      <source media="(prefers-color-scheme: light)" srcset="images/query-light.png">
-      <img class="shot" src="images/query-dark.png" width="1920" height="1140" alt="Rustgres with a list of tables on the left, and a query above its 60 result rows on the right">
+      <source media="(prefers-color-scheme: dark)" srcset="images/query-dark.png">
+      <img class="shot" src="images/query-light.png" width="2880" height="1800" alt="Rustgres with a list of tables on the left, and a query above its result rows on the right">
     </picture>
-  </section>
-
-  <section class="wrap" id="numbers">
-    <h2>Small is a tested promise</h2>
-    <p class="intro">Every change is measured. If one of these goes over its limit, the change is not accepted.</p>
-    <dl class="numbers">
-      <div style="--used: 17%"><dt>Docker image, compressed</dt><dd>3.4 MB <span>of 20 MB allowed</span></dd></div>
-      <div style="--used: 15%"><dt>From start to ready</dt><dd>0.15 s <span>of 1 s allowed</span></dd></div>
-      <div style="--used: 66%"><dt>First page load</dt><dd>164 KB <span>of 250 KB allowed</span></dd></div>
-      <div style="--used: 10%"><dt>Memory while reading 1,000,000 rows</dt><dd>6 MB <span>of 60 MB allowed</span></dd></div>
-    </dl>
-    <p class="note">Measured on 22 December 2026 on a PC with Docker Desktop. <a href="https://github.com/ricardojvsoares/Rustgres#size-and-speed">How it is measured</a></p>
   </section>
 
   <section class="try" id="try">
     <div class="wrap">
-      <h2>See the SQL before it runs</h2>
-      <p class="intro">Change a price or delete a row. This is what Rustgres would ask you to approve.</p>
+      <div class="heading">
+        <h2>Read the SQL before it runs</h2>
+        <p>Change a price or delete a row. This is what Rustgres would ask you to approve.</p>
+      </div>
       <div class="demo">
         <div class="scroll">
           <table>
@@ -75,30 +80,73 @@
     </div>
   </section>
 
-  <section class="wrap split" id="rows-section">
-    <div>
-      <h2>A million rows, without loading a million rows</h2>
-      <p>Your browser gets the rows you look at. The rest stay in Postgres until you scroll to them, or jump straight to the last one.</p>
+  <section class="wrap" id="look">
+    <div class="heading">
+      <h2>Everything has its place</h2>
+      <p>The editor stays in the middle. The rest opens when you ask for it.</p>
     </div>
-    <figure>
-      <button type="button" class="play" id="play">Play recording <span>12 s, 2 MB</span></button>
-      <img class="shot" id="film" src="images/query-dark.png" width="960" height="570" loading="lazy" alt="Rustgres showing a query and its rows">
-    </figure>
+    <div class="gallery">
+      <div class="choices" role="group" aria-label="Choose a picture">
+        <button type="button" data-shot="diagram" aria-pressed="true"><strong>Diagram</strong><span>Follow the foreign keys between your tables, and drag them where you like.</span></button>
+        <button type="button" data-shot="history" aria-pressed="false"><strong>History</strong><span>Find what you ran last week, with its result, its duration or its error.</span></button>
+        <button type="button" data-shot="statistics" aria-pressed="false"><strong>Statistics</strong><span>See which of your queries are slow, and how each run compares.</span></button>
+        <button type="button" data-shot="menu" aria-pressed="false"><strong>Menus</strong><span>Right-click a table to read it, generate SQL, or drop it after a warning.</span></button>
+        <button type="button" data-shot="settings" aria-pressed="false"><strong>Settings</strong><span>Change the font, the row limit and how values look. It is remembered.</span></button>
+      </div>
+      <figure>
+        <picture>
+          <source id="shot-dark" media="(prefers-color-scheme: dark)" srcset="images/diagram-dark.png">
+          <img class="shot" id="shot" src="images/diagram-light.png" width="2880" height="1800" loading="lazy" alt="Seven tables of a shop, joined by lines that show their foreign keys">
+        </picture>
+      </figure>
+    </div>
+  </section>
+
+  <section class="million" id="million">
+    <div class="wrap">
+      <p class="figure" aria-hidden="true">1,000,000</p>
+      <div class="heading">
+        <h2>A million rows, without the wait</h2>
+        <p>Your browser gets the rows you look at. The rest stay in Postgres until you scroll to them, or jump straight to the last one.</p>
+      </div>
+      <figure>
+        <button type="button" class="button play" id="play">Play the recording <span>13 s, 3.8 MB</span></button>
+        <img class="shot" id="film" src="images/film.png" width="1120" height="700" loading="lazy" alt="Rustgres showing the last of a million rows">
+      </figure>
+    </div>
   </section>
 
   <section class="wrap" id="keys">
-    <h2>Your hands stay on the keyboard</h2>
+    <div class="heading">
+      <h2>Your hands can stay on the keyboard</h2>
+      <p>Every button has a command, and one shortcut finds them all.</p>
+    </div>
     <dl class="keys">
       <div class="main"><dt><kbd>Ctrl</kbd> <kbd>K</kbd></dt><dd>Find any command</dd></div>
       <div><dt><kbd>Ctrl</kbd> <kbd>Enter</kbd></dt><dd>Run the statement at the cursor</dd></div>
-      <div><dt><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Enter</kbd></dt><dd>Run the whole script</dd></div>
+      <div><dt><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>F</kbd></dt><dd>Format it</dd></div>
+      <div><dt><kbd>Esc</kbd></dt><dd>Stop it, in Postgres too</dd></div>
       <div><dt><kbd>Ctrl</kbd> <kbd>P</kbd></dt><dd>Open a table by name</dd></div>
       <div><dt><kbd>Alt</kbd> <kbd>H</kbd></dt><dd>Search your history</dd></div>
       <div><dt><kbd>Alt</kbd> <kbd>E</kbd></dt><dd>Show the query plan</dd></div>
     </dl>
   </section>
 
-  <section class="wrap split" id="private">
+  <section class="wrap" id="numbers">
+    <div class="heading">
+      <h2>Small, and kept small</h2>
+      <p>Every change is measured. One that goes over a limit is not accepted.</p>
+    </div>
+    <dl class="numbers">
+      <div style="--used: 20.5%"><dt>Docker image, compressed</dt><dd>4.1 MB <span>of 20 MB allowed</span></dd></div>
+      <div style="--used: 15.8%"><dt>From start to ready</dt><dd>0.16 s <span>of 1 s allowed</span></dd></div>
+      <div style="--used: 92.5%"><dt>First page load, with its fonts</dt><dd>278 KB <span>of 300 KB allowed</span></dd></div>
+      <div style="--used: 11.2%"><dt>Memory while reading 1,000,000 rows</dt><dd>7 MB <span>of 60 MB allowed</span></dd></div>
+    </dl>
+    <p class="note">Measured on 22 December 2026 on a PC with Docker Desktop. <a href="https://github.com/ricardojvsoares/Rustgres#size-and-speed">How it is measured</a></p>
+  </section>
+
+  <section class="wrap pair" id="private">
     <h2>Your data stays with you</h2>
     <ul class="plain">
       <li><strong>No telemetry.</strong> The page loads nothing from other sites.</li>
@@ -108,13 +156,12 @@
     </ul>
   </section>
 
-  <section class="wrap" id="limits">
+  <section class="wrap pair" id="limits">
     <h2>What it does not do</h2>
-    <p class="intro">Check these first. They may rule it out for you.</p>
-    <ul class="limits">
-      <li>Postgres 15 to 19 only, no other databases.</li>
-      <li>One user. There are no accounts or roles.</li>
-      <li>No HTTPS of its own. Put a proxy in front of it to reach it from elsewhere.</li>
+    <ul class="plain">
+      <li>It works with Postgres 15 to 19, and no other databases.</li>
+      <li>It has one user. There are no accounts or roles.</li>
+      <li>It has no HTTPS of its own. Put a proxy in front of it to reach it from elsewhere.</li>
       <li>It does not work through PgBouncer in transaction mode.</li>
       <li>Rows can be edited only in tables with a primary key.</li>
     </ul>
@@ -122,8 +169,10 @@
 
   <section class="start" id="start">
     <div class="wrap">
-      <h2>Start it</h2>
-      <p class="intro">You need Docker. Choose your own password, then open <code>http://localhost:8432</code>.</p>
+      <div class="heading">
+        <h2>Start it</h2>
+        <p>You need Docker. Choose your own password, then open <code>http://localhost:8432</code>.</p>
+      </div>
       <div class="command">
         <pre tabindex="0" aria-label="Docker command"><code id="command">docker run -d --name rustgres \
   -p 127.0.0.1:8432:8432 \
@@ -133,13 +182,19 @@
   ghcr.io/ricardojvsoares/rustgres</code></pre>
         <button type="button" class="button" id="copy">Copy</button>
       </div>
-      <p>For a database on the same computer, connect to the host <code>host.docker.internal</code>.</p>
+      <p class="note">For a database on the same computer, connect to the host <code>host.docker.internal</code>.</p>
     </div>
   </section>
 </main>
 
 <footer class="wrap">
-  <p>Found a bug, or want to help? <a href="https://github.com/ricardojvsoares/Rustgres/blob/main/CONTRIBUTING.md">How to contribute</a></p>
+  <p><strong>Rustgres</strong> A calmer place for PostgreSQL.</p>
+  <ul>
+    <li><a href="https://github.com/ricardojvsoares/Rustgres#readme">Documentation</a></li>
+    <li><a href="https://github.com/ricardojvsoares/Rustgres/blob/main/CONTRIBUTING.md">How to contribute</a></li>
+    <li><a href="https://github.com/ricardojvsoares/Rustgres/blob/main/LICENSE">MIT licence</a></li>
+    <li><a href="fonts/licenses.txt">Font licences</a></li>
+  </ul>
   <p>Most of the code was written with an AI tool, Claude Code.</p>
 </footer>
 </body>

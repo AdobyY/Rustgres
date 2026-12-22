@@ -1,5 +1,11 @@
 //! Splits SQL scripts and classifies statements without parsing them fully.
 
+mod mask;
+mod risk;
+
+pub use mask::mask_secrets;
+pub use risk::{Risk, risk};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// Returns rows that a cursor can page through.
@@ -273,6 +279,36 @@ pub fn needs_table_alone(text: &str) -> bool {
     }
 }
 
+/// Whether a query locks the rows it returns, as with `FOR UPDATE`.
+pub fn locks_rows(text: &str) -> bool {
+    let mut after_for = false;
+    (Scanner { text, at: 0 }).any(|(token, ..)| {
+        let Token::Word(word) = token else {
+            after_for = false;
+            return false;
+        };
+        let found = after_for && matches!(word.as_str(), "update" | "share" | "no" | "key");
+        after_for = word == "for";
+        found
+    })
+}
+
+/// Whether Postgres refuses to run a statement inside a transaction.
+pub fn refuses_transaction(text: &str) -> bool {
+    let words = first_words(text, 5);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["vacuum" | "cluster", ..]
+        | ["alter", "system", ..]
+        | ["discard", "all", ..]
+        | ["commit" | "rollback", "prepared", ..]
+        | ["create" | "drop", "database" | "tablespace" | "subscription", ..]
+        | ["reindex", "database" | "system" | "schema", ..] => true,
+        ["create" | "drop" | "reindex", ..] => words.contains(&"concurrently"),
+        _ => false,
+    }
+}
+
 /// The first unquoted words of a statement, in lower case.
 pub fn first_words(text: &str, count: usize) -> Vec<String> {
     let words = Scanner { text, at: 0 }.map_while(|(token, ..)| match token {
@@ -416,10 +452,105 @@ mod tests {
     }
 
     #[test]
+    fn knows_what_cannot_run_in_a_transaction() {
+        for sql in [
+            "VACUUM t",
+            "create unique index concurrently i on t (a)",
+            "drop index concurrently if exists i",
+            "reindex table concurrently t",
+            "create database d",
+            "alter system set a = 1",
+        ] {
+            assert!(refuses_transaction(sql), "{sql}");
+        }
+        for sql in ["create index i on t (a)", "select 1", "drop table t", "reindex table t"] {
+            assert!(!refuses_transaction(sql), "{sql}");
+        }
+    }
+
+    #[test]
     fn recognises_ddl() {
         assert!(is_ddl("-- x\nCREATE table t()"));
         assert!(is_ddl("drop table t"));
         assert!(!is_ddl("select 'create'"));
         assert!(!is_ddl(""));
+    }
+
+    #[test]
+    fn masks_passwords_and_nothing_else() {
+        for (sql, masked) in [
+            ("alter role a password 'x''y' login", "alter role a password '***' login"),
+            ("ALTER USER a ENCRYPTED PASSWORD E'x\\'y'", "ALTER USER a ENCRYPTED PASSWORD '***'"),
+            ("alter role a password $x$pw$x$", "alter role a password '***'"),
+            ("alter role a password null", "alter role a password null"),
+            ("options (user 'u', password 'p')", "options (user 'u', password '***')"),
+            (
+                "update t set \"password\" = 'p', b = 'c'",
+                "update t set \"password\" = '***', b = 'c'",
+            ),
+            ("select 1 where password = other", "select 1 where password = other"),
+            ("select dblink('host=h password=p q')", "select dblink('host=h password=*** q')"),
+            ("connection 'password=''a b'' x=1'", "connection 'password=''***'' x=1'"),
+            ("select 'postgres://u:p@h/d'", "select 'postgres://u:***@h/d'"),
+            ("-- postgres://u:p@h/d\nselect 1", "-- postgres://u:***@h/d\nselect 1"),
+            (
+                "do $$ begin alter role é password 'p'; end $$",
+                "do $$ begin alter role é password '***'; end $$",
+            ),
+            ("execute 'alter role a password ''p'''", "execute 'alter role a password ''***'''"),
+            ("select 'the password is wrong'", "select 'the password is wrong'"),
+            ("select 'http://h/a:b@c'", "select 'http://h/a:b@c'"),
+            (
+                "insert into t values ('{\"password\": \"p\", \"a\": \"b\"}')",
+                "insert into t values ('{\"password\": \"***\", \"a\": \"b\"}')",
+            ),
+            (
+                "select 'Your password''s old. Isn''t it'",
+                "select 'Your password''s old. Isn''t it'",
+            ),
+            ("select '\"password\", \"x\"'", "select '\"password\", \"x\"'"),
+            (
+                "-- alter role a password 'p'\nselect 1 /* password=p */",
+                "-- alter role a password '***'\nselect 1 /* password=*** */",
+            ),
+            ("alter role a password U&'p' login", "alter role a password U&'***' login"),
+        ] {
+            assert_eq!(mask_secrets(sql).0, masked);
+        }
+        assert_eq!(mask_secrets("alter role a password 'p'").1, ["p"]);
+        assert!(mask_secrets("select 1").1.is_empty());
+    }
+
+    #[test]
+    fn finds_risky_statements() {
+        for (sql, expected) in [
+            ("drop table t", Some(Risk::Drop)),
+            ("/* x */ DROP SCHEMA s cascade", Some(Risk::Drop)),
+            ("alter table t drop column c", Some(Risk::Drop)),
+            ("alter table t drop c", Some(Risk::Drop)),
+            ("alter table t alter c drop not null", None),
+            ("alter table t alter c drop default", None),
+            ("alter table t drop constraint c", None),
+            ("truncate t", Some(Risk::Truncate)),
+            ("delete from t", Some(Risk::Delete)),
+            ("delete from t where a = 1", None),
+            ("delete from t using (select 1 where true) x", Some(Risk::Delete)),
+            ("update t set a = 1", Some(Risk::Update)),
+            ("update t set a = (select 1 where true)", Some(Risk::Update)),
+            ("update t set a = 1 where b", None),
+            ("with x as (select 1) delete from t", Some(Risk::Delete)),
+            ("with x as (delete from t returning *) select * from x", Some(Risk::Delete)),
+            ("explain analyze delete from t", Some(Risk::Delete)),
+            ("explain (analyze) delete from t", Some(Risk::Delete)),
+            ("explain delete from t", None),
+            ("select * from t for update", None),
+            ("with x as (select 1) select * from t for no key update", None),
+            ("insert into t values (1) on conflict (a) do update set a = 2", None),
+            ("create function f() returns void begin atomic delete from t; end", None),
+            ("select 'drop table t'", None),
+            ("select \"delete\" from t", None),
+        ] {
+            assert_eq!(risk(sql), expected, "{sql}");
+        }
     }
 }

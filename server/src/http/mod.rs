@@ -2,6 +2,7 @@ pub mod auth;
 mod catalog;
 mod connections;
 mod files;
+mod library;
 mod tabs;
 
 use crate::{AppState, error::ApiError};
@@ -21,7 +22,7 @@ const LOGIN_BODY_LIMIT: usize = 16 * 1024;
 /// CodeMirror adds style elements, so inline styles must be allowed.
 const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; \
     style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; \
-    form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+    font-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 pub fn router(state: AppState) -> Router {
     let private = Router::new()
@@ -36,9 +37,14 @@ pub fn router(state: AppState) -> Router {
         .route("/connections/{id}/catalog/search", get(catalog::search))
         .route("/connections/{id}/catalog/completion", get(catalog::completion))
         .route("/connections/{id}/catalog/details", get(catalog::details))
+        .route("/connections/{id}/catalog/object", get(catalog::object))
+        .route("/connections/{id}/catalog/schema", get(catalog::schema))
+        .route("/connections/{id}/catalog/statement", get(catalog::statement))
+        .route("/connections/{id}/catalog/diagram", get(catalog::diagram))
         .route("/tabs", get(tabs::list))
         .route("/tabs/{id}", put(tabs::save).delete(tabs::delete))
         .route("/tabs/{id}/run", post(tabs::run))
+        .route("/tabs/{id}/refine", post(tabs::refine))
         .route("/split", post(tabs::split))
         .route("/tabs/{id}/explain", post(tabs::explain))
         .route("/tabs/{id}/table", post(tabs::table))
@@ -57,7 +63,12 @@ pub fn router(state: AppState) -> Router {
             post(tabs::export_rows).layer(DefaultBodyLimit::max(tabs::EXPORT_BODY_LIMIT)),
         )
         .route("/ping", post(tabs::ping))
-        .route("/history", get(tabs::history).delete(tabs::clear_history))
+        .route("/history", get(library::history).delete(library::clear_history))
+        .route("/history/{id}", put(library::pin_history).delete(library::delete_history))
+        .route("/statistics", get(library::statistics))
+        .route("/statistics/runs", post(library::runs))
+        .route("/saved", get(library::saved).post(library::create_saved))
+        .route("/saved/{id}", put(library::update_saved).delete(library::delete_saved))
         .route("/settings/{name}", get(tabs::setting).put(tabs::set_setting))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "not_found", "Not found.") })
         .layer(from_fn_with_state(state.clone(), auth::require_login));
