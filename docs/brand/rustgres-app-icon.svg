@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">Rustgres app icon</title>
+  <desc id="desc">A sage-green rounded square with three stacked cream data layers and a small clay accent dot.</desc>
+  <rect x="0" y="0" width="512" height="512" rx="128" fill="#718779"/>
+  <g fill="#F8F5EE">
+    <rect x="196" y="164" width="120" height="30" rx="15"/>
+    <rect x="152" y="241" width="208" height="30" rx="15"/>
+    <rect x="196" y="318" width="120" height="30" rx="15"/>
+  </g>
+  <circle cx="352" cy="333" r="12" fill="#D49A7D"/>
+</svg>

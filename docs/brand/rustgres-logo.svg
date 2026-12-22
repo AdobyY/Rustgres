@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="176" viewBox="0 0 640 176" role="img" aria-labelledby="title desc">
+  <title id="title">Rustgres</title>
+  <desc id="desc">Rustgres logo: a soft sage-green rounded square containing three stacked cream data layers, next to the rustgres wordmark.</desc>
+  <rect x="16" y="16" width="144" height="144" rx="38" fill="#718779"/>
+  <g fill="#F8F5EE">
+    <rect x="55" y="48" width="66" height="15" rx="7.5"/>
+    <rect x="40" y="81" width="96" height="15" rx="7.5"/>
+    <rect x="55" y="114" width="66" height="15" rx="7.5"/>
+  </g>
+  <circle cx="131" cy="121.5" r="5.5" fill="#D49A7D"/>
+  <text x="190" y="111" fill="#303832" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="68" font-weight="650" letter-spacing="-3.2">rustgres</text>
+</svg>
