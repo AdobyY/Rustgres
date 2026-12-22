@@ -101,3 +101,21 @@ test("the list in the sidebar follows new runs", async ({ workspace: page }) => 
   await expect(page.getByRole("tab", { name: "query2" })).toHaveAttribute("aria-selected", "true");
   await expect(editor(page)).toHaveText("select 'fresh'");
 });
+
+test("a statement whose password was left out is opened, not run", async ({ workspace: page, backend }) => {
+  await backend.sql("create table logins(name text, password text); insert into logins values ('ada', 'x')");
+  await run(page, "update logins set password = 'secret' where name = 'ada'");
+  await openHistory(page);
+  await entry(page, "update logins").getByRole("button", { name: "Run again" }).click();
+  await expect(editor(page)).toContainText("password = '***'");
+  await expect(page.getByText("A password was left out of this statement")).toBeVisible();
+  expect(await backend.sql("select password from logins")).toEqual([["secret"]]);
+});
+
+test("errors are searched too", async ({ workspace: page }) => {
+  await run(page, "select nope");
+  await run(page, "select 1");
+  await openHistory(page);
+  await view(page).getByRole("searchbox", { name: "Search history" }).fill("does not exist");
+  await expect(entries(page)).toHaveCount(1);
+});

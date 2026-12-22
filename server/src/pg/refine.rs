@@ -75,6 +75,9 @@ fn alias(column: usize) -> String {
 impl Refinement {
     /// `names` are the columns of `query`, which the new query returns as they are.
     pub(super) fn query(&self, query: &str, names: &[&str]) -> Result<String, String> {
+        if names.is_empty() {
+            return Err("The result has no columns.".into());
+        }
         let used = self.sort.iter().map(|sort| sort.column);
         let mut used = used.chain(self.filters.iter().map(|filter| filter.column));
         if used.any(|column| column >= names.len()) {

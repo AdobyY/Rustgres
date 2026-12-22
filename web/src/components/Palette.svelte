@@ -5,6 +5,7 @@
   import { app } from "../lib/app.svelte";
   import type { CatalogObject } from "../lib/catalog.svelte";
   import { commands, shortcutText } from "../lib/commands";
+  import { openPast } from "../lib/run.svelte";
   import { tabs } from "../lib/tabs.svelte";
 
   let { mode }: { mode: "commands" | "history" | "tables" } = $props();
@@ -76,12 +77,12 @@
 
   async function history(text: string): Promise<Item[]> {
     const found = await past.load({ connectionId: app.connectionId, q: text });
-    return found.map(({ id, sql, ms, rows, rowsPartial, error, at }) => ({
+    return found.map(({ id, sql, ms, rows, rowsPartial, error, at, masked }) => ({
       id: String(id),
       title: sql.replace(/\s+/g, " ").slice(0, 300),
       note: `${when(at)} · ${error ?? [duration(ms), rows !== null && rowCount(rows, rowsPartial)].filter(Boolean).join(" · ")}`,
       code: true,
-      choose: () => tabs.open(sql),
+      choose: () => void openPast({ sql, masked }),
     }));
   }
 

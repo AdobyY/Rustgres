@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
-import { button, cell, cells, menuItem, run, status } from "./helpers";
+import { button, cell, cells, editor, menuItem, run, status } from "./helpers";
 
 const header = (page: Page, name: RegExp) => page.getByRole("columnheader", { name });
 const first = (page: Page) => cells(page).first();
@@ -115,4 +115,25 @@ test("a result is run again on request", async ({ workspace: page, backend }) =>
   await backend.sql("insert into t values (1)");
   await button(page, "Refresh results").click();
   await expect(first(page)).toHaveText("1");
+});
+
+test("a transaction that was lost is not shown as open", async ({ workspace: page, backend }) => {
+  await run(page, "begin; select 1 as a");
+  await expect(status(page)).toContainText("Transaction open");
+  await backend.sql(
+    "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname = current_database()",
+  );
+  await header(page, /^a/).click();
+  await expect(page.getByRole("alert")).toContainText("The open transaction was lost.");
+  await expect(status(page)).not.toContainText("Transaction open");
+});
+
+test("Escape in a dialog does not stop the statement behind it", async ({ workspace: page }) => {
+  await editor(page).fill("select pg_sleep(2), 'finished' as word");
+  await page.keyboard.press("Control+Enter");
+  await expect(button(page, "Stop").first()).toBeEnabled();
+  await page.keyboard.press("Control+,");
+  await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(cell(page, "finished")).toBeVisible();
 });

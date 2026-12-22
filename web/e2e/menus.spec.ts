@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
-import { button, cell, editor, menuItem, treeItem } from "./helpers";
+import { button, cell, editor, menuItem, setting, treeItem } from "./helpers";
 
 const menu = (page: Page) => page.getByRole("menu");
 const SHOP = `create table orders(id int primary key, note text not null);
@@ -154,4 +154,14 @@ test("a refresh that fails says so on its row, and can be repeated", async ({ wo
   await page.unroute("**/catalog/objects?*");
   await choose(page, "sales", "Refresh");
   await expect(treeItem(page, "sales")).not.toHaveAccessibleDescription(/permission denied/);
+});
+
+test("an object is dropped for good without auto-commit too", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await setting(page, "Execution", (dialog) => dialog.getByLabel("Commit each statement").uncheck());
+  await openGroup(page, "Views");
+  await choose(page, "recent", "Drop view…");
+  await page.getByRole("dialog").getByRole("button", { name: "Drop view" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect.poll(() => backend.sql("select to_regclass('recent')::text")).toEqual([[null]]);
 });

@@ -279,6 +279,20 @@ pub fn needs_table_alone(text: &str) -> bool {
     }
 }
 
+/// Whether a query locks the rows it returns, as with `FOR UPDATE`.
+pub fn locks_rows(text: &str) -> bool {
+    let mut after_for = false;
+    (Scanner { text, at: 0 }).any(|(token, ..)| {
+        let Token::Word(word) = token else {
+            after_for = false;
+            return false;
+        };
+        let found = after_for && matches!(word.as_str(), "update" | "share" | "no" | "key");
+        after_for = word == "for";
+        found
+    })
+}
+
 /// Whether Postgres refuses to run a statement inside a transaction.
 pub fn refuses_transaction(text: &str) -> bool {
     let words = first_words(text, 5);
@@ -486,6 +500,20 @@ mod tests {
             ("execute 'alter role a password ''p'''", "execute 'alter role a password ''***'''"),
             ("select 'the password is wrong'", "select 'the password is wrong'"),
             ("select 'http://h/a:b@c'", "select 'http://h/a:b@c'"),
+            (
+                "insert into t values ('{\"password\": \"p\", \"a\": \"b\"}')",
+                "insert into t values ('{\"password\": \"***\", \"a\": \"b\"}')",
+            ),
+            (
+                "select 'Your password''s old. Isn''t it'",
+                "select 'Your password''s old. Isn''t it'",
+            ),
+            ("select '\"password\", \"x\"'", "select '\"password\", \"x\"'"),
+            (
+                "-- alter role a password 'p'\nselect 1 /* password=p */",
+                "-- alter role a password '***'\nselect 1 /* password=*** */",
+            ),
+            ("alter role a password U&'p' login", "alter role a password U&'***' login"),
         ] {
             assert_eq!(mask_secrets(sql).0, masked);
         }

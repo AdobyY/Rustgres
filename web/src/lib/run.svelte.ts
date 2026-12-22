@@ -3,7 +3,7 @@ import { app, ask, report } from "./app.svelte";
 import { errorText } from "./api";
 import { formatSql } from "./format";
 import { preferences } from "./preferences.svelte";
-import { split, statementAt, type Risk, type Tab } from "./tabs.svelte";
+import { split, statementAt, tabs, type Risk, type Tab } from "./tabs.svelte";
 
 let view: EditorView | undefined;
 
@@ -64,6 +64,18 @@ export function run(tab: Tab) {
 export function runAll(tab: Tab, sql = tab.sql) {
   if (tab.running) return;
   report(mayRun(sql).then((yes) => (yes ? tab.run(sql, 0) : undefined)));
+}
+
+/** Opens a statement from the history, and says so when it is not as it was. */
+export function openPast({ sql, masked }: { sql: string; masked: boolean }): Tab {
+  if (masked) app.notice = "A password was left out of this statement. Put it back in place of *** before you run it.";
+  return tabs.open(sql);
+}
+
+/** Runs a statement from the history again. Without its password it would do something else, so then it is only opened. */
+export function runPast(item: { sql: string; masked: boolean }) {
+  const tab = openPast(item);
+  if (!item.masked) runAll(tab);
 }
 
 /** Lays out the selection, or the statement at the cursor. */

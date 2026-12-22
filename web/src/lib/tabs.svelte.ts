@@ -342,9 +342,9 @@ export class Tab {
   }
 
   /** Runs `script`. `base` is where it starts in the editor, or null when it did not come from there. */
-  async run(script: string, base: number | null = null) {
+  async run(script: string, base: number | null = null, options = runOptions()) {
     if (this.running || !script.trim()) return;
-    await this.execute("run", { script, options: runOptions() }, base);
+    await this.execute("run", { script, options }, base);
   }
 
   /** Loads a table's rows. */
@@ -353,7 +353,6 @@ export class Tab {
   }
 
   private async execute(action: "run" | "table", body: object, base: number | null) {
-    const hadTransaction = this.tx !== "auto";
     if (tabs.active === this && this.isEditor && !layout.results) setLayout({ results: true });
     this.running = true;
     this.cancelled = false;
@@ -370,12 +369,10 @@ export class Tab {
     let drawn = 0;
     let elapsed = 0;
     const fail = (error: PgFail) => {
-      let text = error.message;
-      if (error.kind === "connection" && hadTransaction) text += " The open transaction was lost.";
+      const text = this.explained(error);
       this.failure = { kind: "error", text, error };
       this.messages.push(this.failure);
       if (error.position !== null && base !== null) this.errorAt = base + error.position;
-      if (error.kind === "connection") this.tx = "auto";
       this.pane = "messages";
     };
     try {
@@ -450,6 +447,13 @@ export class Tab {
     }
   }
 
+  /** An error's text. A lost connection takes an open transaction with it. */
+  private explained(error: PgFail): string {
+    if (error.kind !== "connection" || this.tx === "auto") return error.message;
+    this.tx = "auto";
+    return `${error.message} The open transaction was lost.`;
+  }
+
   /** Runs a result's query again, sorted and filtered. When that fails, the rows stay as they were. */
   async refine(old: Result, how: Refinement) {
     if (this.running) return;
@@ -474,11 +478,11 @@ export class Tab {
           this.ms = event.ms;
         } else if (event.type === "failed") {
           this.cancelled = event.error.kind === "cancelled";
-          old.problem = event.error.message;
+          old.problem = this.explained(event.error);
         } else if (event.type === "tx") this.tx = event.state;
       }
     } catch (e) {
-      old.problem = errorText(e);
+      old.problem = e instanceof ApiFail && e.pg ? this.explained(e.pg) : errorText(e);
     } finally {
       this.running = false;
     }
@@ -494,13 +498,13 @@ export class Tab {
     this.errorAt = null;
     this.messages = [];
     try {
-      const body = { connectionId: this.connectionId, statement, analyze };
+      const body = { connectionId: this.connectionId, statement, analyze, options: runOptions() };
       const { plan } = await api<{ plan: string }>("POST", `/tabs/${this.id}/explain`, body);
       this.plan = { text: plan, analyzed: analyze, sql: statement };
       this.pane = "plan";
     } catch (e) {
       const error = e instanceof ApiFail ? e.pg : null;
-      this.failure = { kind: "error", text: errorText(e), error: error ?? undefined };
+      this.failure = { kind: "error", text: error ? this.explained(error) : errorText(e), error: error ?? undefined };
       this.messages.push(this.failure);
       if (error && error.position !== null) this.errorAt = base + error.position;
       this.pane = "messages";

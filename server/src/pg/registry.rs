@@ -37,9 +37,17 @@ struct Entry {
 #[derive(Default)]
 struct Tabs {
     entries: HashMap<String, Entry>,
-    /// Tabs whose session was closed because their browser went quiet, and whether that rolled back
-    /// an open transaction.
-    timed_out: HashMap<String, bool>,
+    /// Tabs that have no session any more, though the user did not end it.
+    gone: HashMap<String, Gone>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    /// An open transaction was rolled back, and nobody has been told.
+    WithTransaction,
+    Quietly,
+    /// The user knows.
+    Told,
 }
 
 type Entries = Mutex<Tabs>;
@@ -47,10 +55,8 @@ type Entries = Mutex<Tabs>;
 /// What a tab's next statement should use.
 enum Next {
     Session(Arc<Session>),
-    /// Open a session. `reopened` is true when the tab lost an earlier one.
-    Open {
-        reopened: bool,
-    },
+    /// Open a session, in place of an earlier one if that is gone.
+    Open(Option<Gone>),
 }
 
 pub struct Registry {
@@ -83,18 +89,18 @@ impl Registry {
         config: &ConnConfig,
         allowed: bool,
     ) -> Result<Arc<Session>, PgFail> {
-        let reopened = match self.next(tab, config)? {
+        let gone = match self.next(tab, config)? {
             Next::Session(session) => return Ok(session),
-            Next::Open { reopened } => reopened,
+            Next::Open(gone) => gone,
         };
-        if reopened && !allowed {
+        if let Some(gone) = gone.filter(|_| !allowed) {
             // Asking again must not open it either.
-            lock(&self.entries).timed_out.insert(tab.to_owned(), false);
+            lock(&self.entries).gone.insert(tab.to_owned(), gone);
             let message = "This tab's connection was closed. Reconnect to go on.";
             return Err(PgFail::new(FailKind::Connection, message));
         }
         let opened = Arc::new(Session::open(config).await?);
-        opened.set_reopened(reopened);
+        opened.set_reopened(gone == Some(Gone::Quietly));
         // Another request may have opened one meanwhile. Keep the first.
         if let Next::Session(session) = self.next(tab, config)? {
             return Ok(session);
@@ -107,16 +113,24 @@ impl Registry {
 
     fn next(&self, tab: &str, config: &ConnConfig) -> Result<Next, PgFail> {
         let mut tabs = lock(&self.entries);
-        let closed = |lost_transaction: bool, message: &str| match lost_transaction {
-            true => Err(PgFail::new(FailKind::Connection, message)),
-            false => Ok(Next::Open { reopened: true }),
+        let tabs = &mut *tabs;
+        // Says once that a transaction was lost. The next statement was perhaps meant for it, so
+        // that must not run on a new connection unless the user allows it.
+        let gone = &mut tabs.gone;
+        let gone_before = gone.remove(tab);
+        let mut lost = |reason: PgFail| {
+            gone.insert(tab.to_owned(), Gone::Told);
+            Err(reason)
         };
-        if let Some(lost_transaction) = tabs.timed_out.remove(tab) {
+        if let Some(how) = gone_before {
             let message = "This tab was out of contact for too long, so its connection was closed.";
-            return closed(lost_transaction, message);
+            return match how {
+                Gone::WithTransaction => lost(PgFail::new(FailKind::Connection, message)),
+                _ => Ok(Next::Open(Some(how))),
+            };
         }
         let Some(entry) = tabs.entries.get_mut(tab) else {
-            return Ok(Next::Open { reopened: false });
+            return Ok(Next::Open(None));
         };
         entry.last_seen = Instant::now();
         if entry.config != *config {
@@ -124,7 +138,10 @@ impl Registry {
             tabs.entries.remove(tab);
             let message = "The connection's settings were changed, so this tab's connection was \
                            closed.";
-            return closed(lost_transaction, message);
+            return match lost_transaction {
+                true => lost(PgFail::new(FailKind::Connection, message)),
+                false => Ok(Next::Open(Some(Gone::Quietly))),
+            };
         }
         if !entry.session.is_lost() {
             return Ok(Next::Session(entry.session.clone()));
@@ -132,8 +149,8 @@ impl Registry {
         let lost_transaction = entry.session.lost_transaction();
         tabs.entries.remove(tab);
         match lost_transaction {
-            Some(reason) => Err(reason),
-            None => Ok(Next::Open { reopened: true }),
+            Some(reason) => lost(reason),
+            None => Ok(Next::Open(Some(Gone::Quietly))),
         }
     }
 
@@ -157,7 +174,7 @@ impl Registry {
     pub async fn close(&self, tab: &str) {
         let entry = {
             let mut tabs = lock(&self.entries);
-            tabs.timed_out.remove(tab);
+            tabs.gone.remove(tab);
             tabs.entries.remove(tab)
         };
         if let Some(entry) = entry {
@@ -195,12 +212,16 @@ async fn clean_up(entries: Weak<Entries>, limits: Limits) {
         let mut ended = Vec::new();
         let sessions: Vec<Arc<Session>> = {
             let mut tabs = lock(&entries);
-            let Tabs { entries, timed_out } = &mut *tabs;
+            let Tabs { entries, gone } = &mut *tabs;
             entries.retain(|tab, entry| {
                 let keep =
                     entry.last_seen.elapsed() < limits.session_idle || entry.session.is_busy();
                 if !keep {
-                    timed_out.insert(tab.clone(), entry.session.tx() != Tx::Auto);
+                    let how = match entry.session.tx() {
+                        Tx::Auto => Gone::Quietly,
+                        _ => Gone::WithTransaction,
+                    };
+                    gone.insert(tab.clone(), how);
                     ended.push(entry.session.clone());
                 }
                 keep

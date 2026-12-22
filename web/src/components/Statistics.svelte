@@ -3,7 +3,8 @@
   import { report } from "../lib/app.svelte";
   import { copyText } from "../lib/grid/text";
   import { history, type HistoryItem } from "../lib/history.svelte";
-  import { tabs, type Tab, type View } from "../lib/tabs.svelte";
+  import { openPast } from "../lib/run.svelte";
+  import { type Tab, type View } from "../lib/tabs.svelte";
   import { duration, rowCount, when } from "../lib/time";
   import Empty from "./Empty.svelte";
   import Icon from "./Icon.svelte";
@@ -121,7 +122,7 @@
           </header>
           <pre>{chosen}</pre>
           <div class="actions">
-            <button onclick={() => tabs.open(chosen)}><Icon name="open" />Open in a new tab</button>
+            <button onclick={() => openPast({ sql: chosen!, masked: runs.some((run) => run.masked) })}><Icon name="open" />Open in a new tab</button>
             <button onclick={() => report(copyText(chosen!))}><Icon name="copy" />Copy</button>
           </div>
           {#if bars.length > 1}

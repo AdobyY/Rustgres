@@ -3,6 +3,7 @@ import { app, ask, report } from "./app.svelte";
 import { catalog, type CatalogObject, type TreeRow } from "./catalog.svelte";
 import { copyText } from "./grid/text";
 import { openMenu, type MenuEntry } from "./menu.svelte";
+import { runOptions } from "./preferences.svelte";
 import { hasRows } from "./table.svelte";
 import { Tab, tabs } from "./tabs.svelte";
 
@@ -12,15 +13,23 @@ type Subject = { kind: string; oid: number } | { kind: "schema"; name: string };
 /** Has the server write a statement, which knows how to quote every name. */
 async function statement(subject: Subject, action: Action): Promise<string> {
   const query = new URLSearchParams({ ...Object.fromEntries(Object.entries(subject).map(([k, v]) => [k, String(v)])), action });
-  return (await api<{ sql: string }>("GET", `/connections/${app.connectionId}/catalog/statement?${query}`)).sql;
+  const { connectionId } = app;
+  const { sql } = await api<{ sql: string }>("GET", `/connections/${connectionId}/catalog/statement?${query}`);
+  // It was written for one database and must not end up in another.
+  if (app.connectionId !== connectionId) throw new Error("You changed the connection meanwhile, so nothing was done.");
+  return sql;
 }
 
 const write = (subject: Subject, action: Action, title: string) =>
   report(statement(subject, action).then((sql) => void tabs.open(sql, title)));
 
+/** A drop that waits for another transaction would otherwise go through unseen, whenever that ends. */
+const DROP_WITHIN = 10_000;
+
 /** Drops something after showing the statement. It runs like any other, so it is in the history too. */
 async function drop(subject: Subject, name: string, what: string) {
   const sql = await statement(subject, "drop");
+  const connectionId = app.connectionId!;
   const sure = await ask({
     title: `Drop ${name}?`,
     text: `This removes the ${what} from the database, with everything in it. It cannot be undone.`,
@@ -29,8 +38,10 @@ async function drop(subject: Subject, name: string, what: string) {
   });
   if (!sure) return;
   // A tab of its own, so that an open transaction elsewhere is not involved.
-  const tab = new Tab({ id: crypto.randomUUID(), connectionId: app.connectionId!, title: name, sql: "", revision: 0 });
-  await tab.run(sql);
+  const tab = new Tab({ id: crypto.randomUUID(), connectionId, title: name, sql: "", revision: 0 });
+  // The dialog was the question, so this does not wait for a COMMIT that the hidden tab never gets.
+  const options = runOptions();
+  await tab.run(sql, null, { ...options, autocommit: true, timeoutMs: Math.min(options.timeoutMs ?? DROP_WITHIN, DROP_WITHIN) });
   report(api("DELETE", `/tabs/${tab.id}`));
   if (tab.failure) {
     const { text, error } = tab.failure;

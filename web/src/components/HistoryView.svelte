@@ -2,8 +2,8 @@
   import { errorText } from "../lib/api";
   import { app, report, selectConnection } from "../lib/app.svelte";
   import { history, type HistoryItem, type Outcome } from "../lib/history.svelte";
-  import { runAll } from "../lib/run.svelte";
-  import { tabs, type Tab } from "../lib/tabs.svelte";
+  import { openPast, runPast } from "../lib/run.svelte";
+  import type { Tab } from "../lib/tabs.svelte";
   import Empty from "./Empty.svelte";
   import HistoryEntry from "./HistoryEntry.svelte";
   import Icon from "./Icon.svelte";
@@ -60,9 +60,8 @@
     more = found.length === PAGE;
   }
 
-  function open(item: HistoryItem) {
+  function select(item: HistoryItem) {
     if (app.connections.some((c) => c.id === item.connectionId)) selectConnection(item.connectionId);
-    return tabs.open(item.sql);
   }
 </script>
 
@@ -101,7 +100,7 @@
     {:else if items}
       <ul>
         {#each items as item (item.id)}
-          <HistoryEntry {item} open={(chosen) => open(chosen)} run={(chosen) => runAll(open(chosen))} />
+          <HistoryEntry {item} open={(chosen) => { select(chosen); openPast(chosen); }} run={(chosen) => { select(chosen); runPast(chosen); }} />
         {/each}
       </ul>
       {#if more}<button onclick={() => report(older())}>Show older statements</button>{/if}

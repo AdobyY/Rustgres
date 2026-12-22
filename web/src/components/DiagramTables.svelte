@@ -7,6 +7,9 @@
   }
   let { all, chosen, done, close }: Props = $props();
 
+  /** As on the server. More cannot be read at once, and would take long to lay out. */
+  const MOST = 60;
+
   let dialog: HTMLDialogElement;
   let q = $state("");
   // svelte-ignore state_referenced_locally
@@ -20,16 +23,16 @@
   <form
     onsubmit={(event) => {
       event.preventDefault();
-      if (picked.length) done(all.filter(({ oid }) => picked.includes(oid)).map(({ oid }) => oid));
+      if (picked.length && picked.length <= MOST) done(all.filter(({ oid }) => picked.includes(oid)).map(({ oid }) => oid));
     }}
   >
     <h2>Tables in the diagram</h2>
     <p class="muted">
-      {all.length} {all.length === 1 ? "table" : "tables"}. {all.length > 60 ? "That is too many to read at once, so choose the ones that matter." : ""}
+      {all.length} {all.length === 1 ? "table" : "tables"}. {all.length > MOST ? `A diagram shows up to ${MOST}, so choose the ones that matter.` : ""}
     </p>
     <div class="tools">
       <input type="search" aria-label="Search tables" placeholder="Search tables…" bind:value={q} />
-      <button type="button" onclick={() => (picked = [...new Set([...picked, ...shown.map(({ oid }) => oid)])])}>All</button>
+      <button type="button" onclick={() => (picked = [...new Set([...picked, ...shown.map(({ oid }) => oid)])].slice(0, MOST))}>All</button>
       <button type="button" onclick={() => (picked = picked.filter((oid) => !shown.some((table) => table.oid === oid)))}>None</button>
     </div>
     <div class="list">
@@ -39,7 +42,7 @@
     </div>
     <div class="actions">
       <button type="button" onclick={() => dialog.close()}>Cancel</button>
-      <button class="primary" disabled={!picked.length}>Show {picked.length} {picked.length === 1 ? "table" : "tables"}</button>
+      <button class="primary" disabled={!picked.length || picked.length > MOST}>Show {picked.length} {picked.length === 1 ? "table" : "tables"}</button>
     </div>
   </form>
 </dialog>

@@ -67,10 +67,11 @@ pub struct HistoryItem {
     /// Seconds since 1970.
     pub at: i64,
     pub pinned: bool,
+    /// Whether a password was taken out of the SQL, so that running it would do something else.
+    pub masked: bool,
 }
 
-const ITEM: &str =
-    "id, connection_id, sql, ms, rows, rows_partial, status, error, at, pinned FROM history";
+const ITEM: &str = "id, connection_id, sql, ms, rows, rows_partial, status, error, at, pinned, masked FROM history";
 
 fn item(row: &Row) -> rusqlite::Result<HistoryItem> {
     Ok(HistoryItem {
@@ -84,6 +85,7 @@ fn item(row: &Row) -> rusqlite::Result<HistoryItem> {
         error: row.get(7)?,
         at: row.get(8)?,
         pinned: row.get(9)?,
+        masked: row.get(10)?,
     })
 }
 
@@ -91,7 +93,7 @@ fn item(row: &Row) -> rusqlite::Result<HistoryItem> {
 pub struct HistoryFilter {
     /// `None` means every connection.
     pub connection_id: Option<String>,
-    /// Matches anywhere in the SQL, ignoring ASCII case.
+    /// Matches anywhere in the SQL or the error, ignoring ASCII case.
     pub query: String,
     pub status: Option<HistoryStatus>,
     /// Only what is pinned.
@@ -129,21 +131,26 @@ pub struct QueryStatistics {
     pub last_at: i64,
     /// The rows of the last run that succeeded.
     pub last_rows: Option<i64>,
+    /// As in [`HistoryItem`].
+    pub masked: bool,
+}
+
+/// Takes secrets out of an error, in which Postgres may quote part of the statement.
+pub(super) fn hide(error: String, secrets: &[String]) -> String {
+    secrets.iter().fold(error, |error, secret| error.replace(secret, "***"))
 }
 
 impl Store {
     /// Adds a statement, without the passwords in it.
     pub fn add_history(&self, entry: &NewHistory) -> Result<()> {
         let (sql, secrets) = mask_secrets(&entry.sql);
-        // Postgres quotes part of the statement in some errors.
-        let error = entry.error.as_ref().map(|error| {
-            secrets.iter().fold(error.clone(), |error, secret| error.replace(secret, "***"))
-        });
+        let error = entry.error.clone().map(|error| hide(error, &secrets));
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT INTO history (connection_id, sql, ms, rows, rows_partial, status, error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO history (connection_id, sql, ms, rows, rows_partial, status, error,
+                                  masked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 entry.connection_id,
                 sql,
@@ -151,7 +158,8 @@ impl Store {
                 entry.rows,
                 entry.rows_partial,
                 entry.status.as_str(),
-                error
+                error,
+                !secrets.is_empty()
             ],
         )?;
         tx.execute(
@@ -169,7 +177,8 @@ impl Store {
         let mut statement = db.prepare_cached(&format!(
             "SELECT {ITEM}
              WHERE (?1 IS NULL OR connection_id = ?1)
-               AND (?2 = '' OR instr(lower(sql), lower(?2)) > 0)
+               AND (?2 = '' OR instr(lower(sql), lower(?2)) > 0
+                    OR instr(lower(error), lower(?2)) > 0)
                AND (?3 IS NULL OR status = ?3)
                AND (pinned OR NOT ?4)
                AND (?5 IS NULL OR id < ?5)
@@ -207,14 +216,16 @@ impl Store {
     pub fn statistics(&self, connection_id: &str) -> Result<Vec<QueryStatistics>> {
         let db = self.db();
         let mut statement = db.prepare_cached(
-            "SELECT s.sql, runs, succeeded, failed, cancelled, least, average, most, last_at, r.rows
+            "SELECT s.sql, runs, succeeded, failed, cancelled, least, average, most, last_at, r.rows,
+                    s.masked
              FROM (
                 SELECT sql, count(*) AS runs, sum(status = 'ok') AS succeeded,
                        sum(status = 'failed') AS failed, sum(status = 'cancelled') AS cancelled,
                        min(ms) FILTER (WHERE status = 'ok') AS least,
                        avg(ms) FILTER (WHERE status = 'ok') AS average,
                        max(ms) FILTER (WHERE status = 'ok') AS most, max(at) AS last_at,
-                       max(id) FILTER (WHERE status = 'ok') AS last_ok, max(id) AS last
+                       max(id) FILTER (WHERE status = 'ok') AS last_ok, max(id) AS last,
+                       max(masked) AS masked
                 FROM history WHERE connection_id = ?1 GROUP BY sql
              ) s
              LEFT JOIN history r ON r.id = s.last_ok
@@ -232,6 +243,7 @@ impl Store {
                 max_ms: row.get(7)?,
                 last_at: row.get(8)?,
                 last_rows: row.get(9)?,
+                masked: row.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

@@ -78,3 +78,15 @@ test("a schema without tables says so", async ({ workspace: page, backend }) => 
   await open(page, backend, "select 1");
   await expect(view(page)).toContainText("no tables");
 });
+
+test("a diagram never holds more than 60 tables", async ({ workspace: page, backend }) => {
+  await backend.sql("do $$ begin for i in 1..62 loop execute format('create table t%s(a int)', i); end loop; end $$");
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "public").click({ button: "right" });
+  await menuItem(page, "Open diagram").click();
+  // It asks by itself, because there are more.
+  const dialog = page.getByRole("dialog", { name: "Tables in the diagram" });
+  await dialog.getByRole("button", { name: "All" }).click();
+  await dialog.getByRole("button", { name: "Show 60 tables" }).click();
+  await expect(page.getByText("60 of 62 tables")).toBeVisible();
+});

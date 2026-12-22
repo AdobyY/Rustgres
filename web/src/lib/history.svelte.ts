@@ -16,6 +16,8 @@ export interface HistoryItem {
   /** Seconds since 1970. */
   at: number;
   pinned: boolean;
+  /** Whether a password was taken out of the SQL, so that running it would do something else. */
+  masked: boolean;
 }
 
 export interface HistoryFilter {

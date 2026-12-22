@@ -36,7 +36,11 @@ const PAGE_STEPS: [u64; 3] = [10, 90, 400];
 const EXPORT_BATCH: u64 = 2000;
 const EXPORT_PART: usize = 64 * 1024;
 const DIRECT_LIMIT: u64 = 10_000;
+/// How long a statement that ran out of time gets to stop before it is asked again.
+const CANCEL_AGAIN: Duration = Duration::from_secs(1);
 const CURSOR: &str = "rustgres_c";
+/// A savepoint around the work of sorting or filtering, which must not cost the user a transaction.
+const REFINE: &str = "rustgres_r";
 
 /// Volatile functions that change nothing. Their rows can be worked out as they are needed.
 const HARMLESS: &str = "'{random,random_normal,gen_random_uuid,uuidv4,uuidv7,clock_timestamp,
@@ -231,26 +235,45 @@ impl Session {
 
     /// Runs one query again, sorted and filtered. Refuses anything that may change data.
     pub async fn refine(&self, statement: &str, how: Refinement, options: Options, out: Out) {
-        let refined = {
-            let state = &mut *self.start().await;
-            self.refined(state, statement, &how).await
-        };
-        match refined {
+        let state = &mut *self.start().await;
+        match self.refined(state, statement, &how).await {
             Ok(query) => {
                 let end = query.encode_utf16().count();
                 let statement = Statement { text: query, start: 0, end, kind: Kind::Cursor };
-                self.run_all(&[statement], 0, options, out).await;
+                self.guarded(state, statement, options, &out).await;
             }
             Err(error) => {
+                if error.kind == FailKind::Connection {
+                    self.set_tx(Tx::Auto);
+                }
                 let _ = out.send(Event::Failed { index: 0, error, ms: 0 }).await;
-                let _ = out.send(Event::Tx { state: self.tx() }).await;
             }
         }
+        let _ = out.send(Event::Tx { state: self.tx() }).await;
     }
 
+    /// Runs a query so that its failure leaves the user's transaction as it was.
+    async fn guarded(&self, state: &mut State, query: Statement, options: Options, out: &Out) {
+        let guard = self.tx() == Tx::Open;
+        if guard && self.exec(&format!("SAVEPOINT {REFINE}")).await.is_err() {
+            self.set_tx(Tx::Failed);
+        }
+        self.work(state, &[query], 0, options, out).await;
+        if !guard || self.is_lost() {
+            return;
+        }
+        if self.tx() == Tx::Failed
+            && self.clean_up(&format!("ROLLBACK TO SAVEPOINT {REFINE}")).await
+        {
+            self.set_tx(Tx::Open);
+        }
+        self.clean_up(&format!("RELEASE SAVEPOINT {REFINE}")).await;
+    }
+
+    /// Writes the new query, and makes sure that Postgres accepts it. The open result stays open.
     async fn refined(
         &self,
-        state: &mut State,
+        state: &State,
         statement: &str,
         how: &Refinement,
     ) -> Result<String, PgFail> {
@@ -258,28 +281,54 @@ impl Session {
         let [Statement { text, kind: Kind::Cursor, .. }] = statements.as_slice() else {
             return Err(rejected("Only the result of a single query can be sorted or filtered."));
         };
-        self.close_cursor(state).await?;
+        if sql::locks_rows(text) {
+            return Err(rejected(
+                "This query locks the rows it returns, so it is not run again to sort or filter it.",
+            ));
+        }
+        // An error must not end the transaction that is open, be it the user's or the result's.
+        let holder = state.cursor.as_ref().map(|cursor| cursor.holder);
+        let guard = self.tx() != Tx::Auto || holder == Some(Holder::Rustgres);
+        if guard {
+            self.exec(&format!("SAVEPOINT {REFINE}")).await.map_err(|e| self.fail(e))?;
+        }
+        let checked = self.checked(text, how).await;
+        if guard {
+            let undo = format!("ROLLBACK TO SAVEPOINT {REFINE}; RELEASE SAVEPOINT {REFINE}");
+            self.exec(&undo).await.map_err(|e| self.fail(e))?;
+        }
+        checked
+    }
+
+    async fn checked(&self, text: &str, how: &Refinement) -> Result<String, PgFail> {
         let (prepared, plan) = tokio::join!(self.client.prepare(text), self.plan(text, true));
-        let checked = async {
-            let prepared = prepared?;
-            Ok((prepared, self.side_effects(plan).await?))
-        };
-        let (prepared, side_effects) = match checked.await {
-            Ok(found) => found,
-            Err(e) => return Err(self.failed_statement(false, e).await),
-        };
-        if side_effects == Some(true) {
+        let prepared = prepared.map_err(|e| self.fail(e))?;
+        if self.side_effects(plan).await.map_err(|e| self.fail(e))? == Some(true) {
             return Err(rejected(
                 "This query calls a function that may change data, so it is not run again to sort \
                  or filter it.",
             ));
         }
         let names: Vec<&str> = prepared.columns().iter().map(|column| column.name()).collect();
-        how.query(text, &names).map_err(|message| rejected(&message))
+        let query = how.query(text, &names).map_err(|message| rejected(&message))?;
+        self.client.prepare(&query).await.map_err(|e| self.fail(e))?;
+        Ok(query)
     }
 
     async fn run_all(&self, statements: &[Statement], hidden: usize, options: Options, out: Out) {
         let state = &mut *self.start().await;
+        self.work(state, statements, hidden, options, &out).await;
+        let _ = out.send(Event::Tx { state: self.tx() }).await;
+    }
+
+    async fn work(
+        &self,
+        state: &mut State,
+        statements: &[Statement],
+        hidden: usize,
+        options: Options,
+        out: &Out,
+    ) {
         state.hidden = hidden;
         state.options = options;
         if self.reopened.swap(false, Ordering::Relaxed) {
@@ -291,7 +340,7 @@ impl Session {
         for (index, statement) in statements.iter().enumerate() {
             let last = index + 1 == statements.len();
             let started = Instant::now();
-            let work = self.statement(state, index, statement, last, &out);
+            let work = self.statement(state, index, statement, last, out);
             match self.limited(options.timeout_ms, work).await {
                 Ok(()) => {}
                 Err(Stop::Closed) => return self.abandon(state).await,
@@ -301,11 +350,10 @@ impl Session {
                     }
                     let ms = started.elapsed().as_millis() as u64;
                     let _ = out.send(Event::Failed { index, error, ms }).await;
-                    break;
+                    return;
                 }
             }
         }
-        let _ = out.send(Event::Tx { state: self.tx() }).await;
     }
 
     /// Waits for the session to be free.
@@ -329,8 +377,18 @@ impl Session {
             () = tokio::time::sleep(Duration::from_millis(ms)) => {}
         }
         self.set_stopped(Some(Stopped::AfterMs(ms)));
-        let _ = self.cancel.cancel_query(self.tls.clone()).await;
-        work.await
+        // A request that arrives between two steps of the work has no effect, so repeat it.
+        loop {
+            let ask = async {
+                let _ = self.cancel.cancel_query(self.tls.clone()).await;
+                tokio::time::sleep(CANCEL_AGAIN).await;
+            };
+            tokio::select! {
+                biased;
+                result = &mut work => return result,
+                () = ask => {}
+            }
+        }
     }
 
     async fn statement(
@@ -429,7 +487,9 @@ impl Session {
     ) -> Result<(u64, End), Stop> {
         let text = &statement.text;
         let tx = self.tx();
-        let mut use_cursor = statement.kind == Kind::Cursor && tx != Tx::Failed;
+        // A cursor locks only the rows that were fetched, and the user expects all of them.
+        let mut use_cursor =
+            statement.kind == Kind::Cursor && tx != Tx::Failed && !sql::locks_rows(text);
         let owns_tx = tx == Tx::Auto;
         if use_cursor {
             let guard = if owns_tx { "BEGIN".into() } else { format!("SAVEPOINT {CURSOR}") };
@@ -679,13 +739,19 @@ impl Session {
 
     /// Ends a transaction that Rustgres opened.
     async fn roll_back(&self) {
-        // Postgres can deliver a cancel request twice. A late copy may stop the ROLLBACK itself.
+        self.clean_up("ROLLBACK").await;
+    }
+
+    /// Runs a command that must not be stopped, and returns whether it worked.
+    async fn clean_up(&self, command: &str) -> bool {
+        // Postgres can deliver a cancel request twice. A late copy may stop the clean-up itself.
         for _ in 0..20 {
-            match self.exec("ROLLBACK").await {
+            match self.exec(command).await {
                 Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED) => {}
-                _ => return,
+                result => return result.is_ok(),
             }
         }
+        false
     }
 
     /// Undoes the `BEGIN` or savepoint made before declaring a cursor.

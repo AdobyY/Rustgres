@@ -20,6 +20,8 @@
   });
 
   function keys(event: KeyboardEvent) {
+    // A dialog takes Escape for itself.
+    if ((event.target as Element).closest?.("dialog")) return;
     if (event.key === "Escape" && !event.defaultPrevented && (tab?.running || tab?.exporting || tab?.loading)) report(tab.cancel());
   }
 

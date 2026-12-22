@@ -222,6 +222,13 @@ fn history_never_holds_a_password() {
     let item = &store.history(&search("a", "")).unwrap()[0];
     assert_eq!(item.sql, "alter role me password '***'");
     assert_eq!(item.error.as_deref(), Some("syntax error at or near \"***\""));
+    assert!(item.masked, "it must not run again as it is");
+    store.add_history(&ran("a", "alter role me password '***'")).unwrap();
+    assert!(store.history(&search("a", "")).unwrap()[0].masked);
+    assert!(store.statistics("a").unwrap()[0].masked);
+    store.add_history(&ran("a", "select 1")).unwrap();
+    assert!(!store.history(&search("a", "")).unwrap()[0].masked);
+    assert_eq!(store.history(&search("a", "SYNTAX")).unwrap().len(), 1, "errors are searched");
     assert!(contains(dir.path(), "alter role me"), "the scan must see stored data");
     assert!(!contains(dir.path(), PASSWORD));
 }
@@ -303,7 +310,8 @@ INSERT INTO history (connection_id, sql, ms, error) VALUES
     ('a', 'select 1', 7, NULL),
     ('a', 'select nope', NULL, 'column does not exist'),
     ('a', 'select pg_sleep(9)', NULL, 'Stopped before it finished.'),
-    ('a', 'create role x password ''hunter2''', 1, NULL);
+    ('a', 'create role x password ''hunter2''', 1, 'near hunter2'),
+    ('a', 'select 2', NULL, 'canceling statement due to user request');
 ";
 
 #[test]
@@ -323,9 +331,12 @@ fn data_from_the_first_release_is_upgraded() {
         let items = store.history(&search("a", "")).unwrap();
         let status: Vec<_> = items.iter().map(|item| item.status).collect();
         use HistoryStatus::{Cancelled, Failed, Ok};
-        assert_eq!(status, [Ok, Cancelled, Failed, Ok]);
-        assert_eq!(items[0].sql, "create role x password '***'");
-        assert_eq!((items[3].ms, items[3].rows, items[3].pinned), (Some(7), None, false));
+        assert_eq!(status, [Cancelled, Failed, Cancelled, Failed, Ok]);
+        assert_eq!(items[1].sql, "create role x password '***'");
+        assert_eq!(items[1].error.as_deref(), Some("near ***"));
+        assert_eq!((items[1].masked, items[4].masked), (true, false));
+        assert!(!contains(dir.path(), "hunter2"));
+        assert_eq!((items[4].ms, items[4].rows, items[4].pinned), (Some(7), None, false));
         assert!(store.saved_queries().unwrap().is_empty());
     }
 }

@@ -8,7 +8,7 @@ use tokio_postgres::{Client, Row, types::Type};
 pub struct Diagram {
     /// Every table of the schema, to choose from.
     pub all: Vec<TableName>,
-    /// The tables shown. Empty when there are too many and none was chosen.
+    /// The tables shown, up to the limit. Empty when there are more and none was chosen.
     pub tables: Vec<Table>,
     /// The foreign keys between the tables shown.
     pub keys: Vec<Key>,
@@ -71,7 +71,7 @@ pub async fn diagram(
     let shown: Vec<&TableName> = match chosen.is_empty() {
         true if all.len() > limit => Vec::new(),
         true => all.iter().collect(),
-        false => all.iter().filter(|table| chosen.contains(&table.oid)).collect(),
+        false => all.iter().filter(|table| chosen.contains(&table.oid)).take(limit).collect(),
     };
     let ids: Vec<u32> = shown.iter().map(|table| table.oid).collect();
     let mut tables: Vec<Table> = shown

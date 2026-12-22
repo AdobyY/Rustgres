@@ -256,6 +256,8 @@ pub struct Explain {
     connection_id: String,
     statement: String,
     analyze: bool,
+    #[serde(default)]
+    options: Options,
 }
 
 pub async fn explain(
@@ -264,7 +266,7 @@ pub async fn explain(
     Json(body): Json<Explain>,
 ) -> Result<Json<Value>> {
     let config = resolve(&app, &body.connection_id).await?;
-    let session = app.sessions.get_or_open(&id, &config).await?;
+    let session = app.sessions.reopen(&id, &config, body.options.reconnect).await?;
     let plan = session.explain(&body.statement, body.analyze).await?;
     Ok(Json(json!({ "plan": plan })))
 }

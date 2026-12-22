@@ -5,7 +5,7 @@
   import { openMenu } from "../lib/menu.svelte";
   import { report } from "../lib/app.svelte";
   import { copyText } from "../lib/grid/text";
-  import { runAll } from "../lib/run.svelte";
+  import { openPast, runPast } from "../lib/run.svelte";
   import { tabs } from "../lib/tabs.svelte";
   import { duration, rowCount, when } from "../lib/time";
   import Empty from "./Empty.svelte";
@@ -36,8 +36,8 @@
   function actions(event: MouseEvent, item: HistoryItem) {
     event.preventDefault();
     openMenu({ x: event.clientX, y: event.clientY }, when(item.at), [
-      { label: "Open in a new tab", icon: "open", run: () => tabs.open(item.sql) },
-      { label: "Run again", icon: "play", run: () => runAll(tabs.open(item.sql)) },
+      { label: "Open in a new tab", icon: "open", run: () => void openPast(item) },
+      { label: "Run again", icon: "play", run: () => runPast(item) },
       { label: "Copy", icon: "copy", run: () => report(copyText(item.sql)) },
       { label: item.pinned ? "Unpin" : "Pin", icon: "pin", run: () => report(history.pin(item)) },
       null,
@@ -65,7 +65,7 @@
     <ul aria-label="Recent statements">
       {#each items ?? [] as item (item.id)}
         <li>
-          <button class="quiet" oncontextmenu={(event) => actions(event, item)} onclick={() => tabs.open(item.sql)}>
+          <button class="quiet" oncontextmenu={(event) => actions(event, item)} onclick={() => openPast(item)}>
             <code>{item.sql.replace(/\s+/g, " ").slice(0, 200)}</code>
             <span class="muted numeric">
               <span class={item.status} title={words[item.status]}><Icon name={icons[item.status]} /></span>

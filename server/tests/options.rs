@@ -155,3 +155,22 @@ async fn a_lost_connection_is_reopened_only_when_allowed() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn after_a_lost_transaction_nothing_connects_by_itself() {
+    both(|db| async move {
+        let r = Registry::new(Limits::default());
+        run(&r.reopen("tab", &db.config, false).await.unwrap(), "begin").await.ok();
+        let kill = "select pg_terminate_backend(pid) from pg_stat_activity
+                    where datname = current_database() and pid <> pg_backend_pid()";
+        db.client().await.batch_execute(kill).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for _ in 0..3 {
+            let fail = r.reopen("tab", &db.config, false).await.err().unwrap();
+            assert_eq!(fail.kind, FailKind::Connection);
+        }
+        r.get_or_open("tab", &db.config).await.unwrap();
+        r.reopen("tab", &db.config, false).await.unwrap();
+    })
+    .await;
+}

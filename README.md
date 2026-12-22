@@ -247,7 +247,8 @@ it: `sudo chown 10001:10001 <folder>`.
   key, you have to enter the passwords again.
 - **History is not encrypted.** The last 1,000 statements of each connection are
   stored, and pinned ones are kept for longer. Rustgres replaces the password in
-  `PASSWORD '…'` and in connection strings with stars first. It cannot recognise
+  `PASSWORD '…'` and in connection strings with stars first, and does not run
+  such a statement again until you put the password back. It cannot recognise
   other secrets, such as a key that you insert into a table. Open tabs and saved
   queries are stored exactly as you wrote them. "Clear history" in `Ctrl+K`
   deletes a connection's history.
