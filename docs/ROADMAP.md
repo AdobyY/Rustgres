@@ -17,7 +17,7 @@ Blocked. Each pull request updates its own row.
 | Finish or undo work when the browser leaves | Critical | `fix/abandoned-transactions` | | Ready for review | | Server |
 | Cancel between the statements of a script | High | `fix/cancel-between-statements` | | Ready for review | Previous row | Server |
 | Upgrade stored data one version at a time | High | `fix/store-upgrade-steps` | | Ready for review | | Server |
-| Copy staged NULLs and large selections correctly | High | `fix/grid-copy` | | Planned | | Unit, browser |
+| Copy staged NULLs and large selections correctly | High | `fix/grid-copy` | | Ready for review | | Unit, browser |
 
 ## Phase 1: everyday use
 

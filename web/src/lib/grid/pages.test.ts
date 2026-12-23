@@ -35,6 +35,15 @@ test("keeps at most 40 pages and drops the least recently used", async () => {
   expect(cache.row(40 * PAGE)).toBeDefined();
 });
 
+test("loading a range keeps the pages of it that are there already", async () => {
+  const cache = new PageCache(async (offset) => page(offset), 3);
+  for (const at of [0, 5, 6]) await cache.fetch(at * PAGE, at * PAGE);
+  // Page 0 is the oldest one now, so loading page 1 must not push it out.
+  await cache.fetch(0, 2 * PAGE - 1);
+  expect(cache.row(0)).toBeDefined();
+  expect(cache.row(PAGE)).toBeDefined();
+});
+
 test("skips pages that were scrolled past", async () => {
   const waiting: (() => void)[] = [];
   const load = vi.fn((offset: number) => new Promise<Cell[][]>((done) => waiting.push(() => done(page(offset)))));
