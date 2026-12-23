@@ -4,6 +4,11 @@ use common::{TestDb, app::App, both};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+};
+use tokio_postgres::Client;
 
 fn form(db: &TestDb) -> Value {
     let c = &db.config;
@@ -355,6 +360,132 @@ async fn a_saved_password_goes_only_to_its_server() {
         let mut moved = form(&db);
         moved["host"] = json!("127.0.0.9");
         app.put(&format!("/api/connections/{id}"), moved).await.ok();
+    })
+    .await;
+}
+
+/// Sends a request over a real connection, waits until `started` is true in the database, and
+/// hangs up without reading the reply.
+async fn hang_up(app: &App, request: (&str, Value), client: &Client, started: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.router();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (request, body) = (request.0, request.1.to_string());
+    let request = format!(
+        "{request} HTTP/1.1\r\nhost: localhost\r\ncookie: {}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        app.cookie(),
+        body.len()
+    );
+    let mut browser = TcpStream::connect(address).await.unwrap();
+    browser.write_all(request.as_bytes()).await.unwrap();
+    until(client, started).await;
+}
+
+/// Waits until a condition is true in the database.
+async fn until(client: &Client, condition: &str) {
+    let sql = format!("SELECT {condition}");
+    for _ in 0..200 {
+        if client.query_one(&sql, &[]).await.unwrap().get(0) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("this did not become true within 10 seconds: {condition}");
+}
+
+/// A condition: a statement that contains `text` is running in another session.
+fn running(text: &str) -> String {
+    format!(
+        "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+         AND state = 'active' AND pid <> pg_backend_pid() AND strpos(query, '{text}') > 0)"
+    )
+}
+
+/// The first column of each row. Also checks that no session is left inside a transaction.
+async fn saved(client: &Client, sql: &str) -> Vec<i32> {
+    let forgotten = "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname = current_database() AND state LIKE 'idle in transaction%'";
+    assert_eq!(client.query_one(forgotten, &[]).await.unwrap().get::<_, i64>(0), 0);
+    client.query(sql, &[]).await.unwrap().iter().map(|row| row.get(0)).collect()
+}
+
+#[tokio::test]
+async fn edits_are_finished_when_the_browser_leaves() {
+    both(|db| async move {
+        let client = db.client().await;
+        let setup = "
+            create table t(id int primary key, n int);
+            insert into t values (1, 1), (2, 2);
+            create function slow() returns trigger language plpgsql
+                as $$ begin perform pg_sleep(1); return new; end $$;
+            create trigger slow before update on t for each row execute function slow()";
+        client.batch_execute(setup).await.unwrap();
+        let (app, id) = connected(&db).await;
+        let open = json!({ "connectionId": id, "schema": "public", "table": "t" });
+        let rows = app.post("/api/tabs/t/table", open.clone()).await.ok().lines().ok();
+        let change = |row: usize| {
+            let row = rows.rows()[row];
+            json!({ "type": "update", "key": [row[0]], "xmin": row[2], "set": { "n": "9" } })
+        };
+        let mut edits = open;
+        edits["changes"] = json!([change(0), change(1)]);
+        let preview = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok();
+        edits["sql"] = preview.json()["sql"].clone();
+        let apply = ("POST /api/tabs/t/edits/apply", edits);
+        hang_up(&app, apply, &client, &running("UPDATE")).await;
+
+        // The user has confirmed the changes, so all of them are saved.
+        until(&client, "(SELECT count(*) = 2 FROM t WHERE n = 9)").await;
+        // So is what the tab writes next.
+        run(&app, "t", &id, "insert into t values (3, 3)").await.ok();
+        assert_eq!(saved(&client, "select n from t order by id").await, [9, 9, 3]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn explaining_stops_when_the_browser_leaves() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(n int)").await.unwrap();
+        let (app, id) = connected(&db).await;
+        let statement = "insert into t select 1 from pg_sleep(60)";
+        let slow = json!({ "connectionId": id, "statement": statement, "analyze": true });
+        let running = running("pg_sleep(60)");
+        hang_up(&app, ("POST /api/tabs/t/explain", slow.clone()), &client, &running).await;
+        until(&client, &format!("NOT {running}")).await;
+        run(&app, "t", &id, "insert into t values (3)").await.ok();
+        assert_eq!(saved(&client, "select n from t").await, [3]);
+
+        // A transaction that the user opened goes on as if nothing had happened.
+        run(&app, "t", &id, "begin; insert into t values (4)").await.ok();
+        hang_up(&app, ("POST /api/tabs/t/explain", slow), &client, &running).await;
+        until(&client, &format!("NOT {running}")).await;
+        run(&app, "t", &id, "insert into t values (5); commit").await.ok();
+        assert_eq!(saved(&client, "select n from t order by n").await, [3, 4, 5]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn counting_can_be_cancelled_after_the_browser_has_left() {
+    both(|db| async move {
+        let client = db.client().await;
+        let (app, id) = connected(&db).await;
+        // The first page is quick. Row 1000 takes a minute.
+        let query =
+            "select g, case when g = 1000 then pg_sleep(60) end from generate_series(1, 2000) g";
+        let opened = run(&app, "t", &id, query).await.ok();
+        let count = format!("GET /api/tabs/t/results/{}/count", opened.one("columns")["resultId"]);
+        let running = running("MOVE FORWARD ALL");
+        hang_up(&app, (&count, json!(null)), &client, &running).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        app.post("/api/tabs/t/cancel", json!({})).await.ok();
+        until(&client, &format!("NOT {running}")).await;
     })
     .await;
 }

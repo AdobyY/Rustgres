@@ -78,6 +78,15 @@ impl App {
         self
     }
 
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+
+    /// The cookie header of a logged-in app.
+    pub fn cookie(&self) -> &str {
+        self.cookie.as_deref().unwrap()
+    }
+
     pub async fn login(self) -> App {
         let r = self.post("/api/login", json!({ "password": PASSWORD })).await.ok();
         self.with_cookie(&r.header("set-cookie").unwrap())

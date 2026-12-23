@@ -370,13 +370,24 @@ impl Session {
     /// Stops the work after `ms`. It then ends with an error of its own, so that it can clean up.
     async fn limited<T>(&self, ms: Option<u64>, work: impl Future<Output = T>) -> T {
         let Some(ms) = ms else { return work.await };
+        let late = tokio::time::sleep(Duration::from_millis(ms));
+        self.stop_when(late, Stopped::AfterMs(ms), work).await
+    }
+
+    /// Stops the work when `signal` ends first, and waits until it has ended.
+    async fn stop_when<T>(
+        &self,
+        signal: impl Future<Output = ()>,
+        why: Stopped,
+        work: impl Future<Output = T>,
+    ) -> T {
         let mut work = pin!(work);
         tokio::select! {
             biased;
             result = &mut work => return result,
-            () = tokio::time::sleep(Duration::from_millis(ms)) => {}
+            () = signal => {}
         }
-        self.set_stopped(Some(Stopped::AfterMs(ms)));
+        self.set_stopped(Some(why));
         // A request that arrives between two steps of the work has no effect, so repeat it.
         loop {
             let ask = async {
@@ -758,7 +769,7 @@ impl Session {
     async fn undo_guard(&self, owns_tx: bool) -> Result<(), PgFail> {
         let undo = match owns_tx {
             true => "ROLLBACK".into(),
-            false => format!("ROLLBACK TO SAVEPOINT {CURSOR}; RELEASE SAVEPOINT {CURSOR}"),
+            false => undo_savepoint(),
         };
         self.exec(&undo).await.map_err(|e| self.fail(e))
     }
@@ -964,8 +975,26 @@ impl Session {
     }
 
     /// Returns the plan of one statement. Analyzing runs it, and then undoes what it did.
-    pub async fn explain(&self, statement: &str, analyze: bool) -> Result<String, PgFail> {
-        let state = &mut *self.start().await;
+    /// It is stopped when `gone` ends, because nobody waits for the plan any more.
+    ///
+    /// Must not be dropped before it ends, or its transaction stays open.
+    pub async fn explain(
+        &self,
+        statement: &str,
+        analyze: bool,
+        gone: impl Future<Output = ()>,
+    ) -> Result<String, PgFail> {
+        let mut gone = pin!(gone);
+        // Other work may keep this waiting for long enough that nobody wants the plan any more.
+        let mut state = tokio::select! {
+            biased;
+            () = &mut gone => {
+                let message = "Cancelled before this statement ran.";
+                return Err(PgFail::new(FailKind::Cancelled, message));
+            }
+            state = self.start() => state,
+        };
+        let state = &mut *state;
         let statements = sql::split(statement);
         let [statement] = statements.as_slice() else {
             return Err(rejected("Select one statement to explain."));
@@ -980,11 +1009,15 @@ impl Session {
         self.exec(&guard).await.map_err(|e| self.fail(e))?;
         let prefix = if analyze { "EXPLAIN (ANALYZE, BUFFERS) " } else { "EXPLAIN " };
         // This protocol refuses text that holds several statements.
-        let result = self.client.query_typed(&format!("{prefix}{}", statement.text), &[]).await;
+        let query = format!("{prefix}{}", statement.text);
+        let work = self.client.query_typed(&query, &[]);
+        let result = self.stop_when(gone, Stopped::ByUser, work).await;
         if owns_tx {
             self.roll_back().await;
         } else {
-            self.undo_guard(false).await?;
+            if !self.clean_up(&undo_savepoint()).await {
+                self.set_tx(Tx::Failed);
+            }
         }
         let rows = result.map_err(|e| {
             let position = char_position(&e).map(|p| p.saturating_sub(prefix.len() as u32));
@@ -997,6 +1030,8 @@ impl Session {
     }
 
     /// Applies statements that must each affect exactly one row. If any does not, none applies.
+    ///
+    /// Must not be dropped before it ends, or its transaction stays open.
     pub async fn apply(&self, statements: &[String]) -> Result<(), ApplyFail> {
         let state = &mut *self.start().await;
         let error = |index| move |error: PgFail| ApplyFail::Error { index, error: Box::new(error) };
@@ -1103,6 +1138,11 @@ impl Session {
 fn opens_transaction(statement: &Statement) -> bool {
     matches!(statement.kind, Kind::Cursor | Kind::Direct)
         && !sql::refuses_transaction(&statement.text)
+}
+
+/// Ends the savepoint that guards the user's transaction, and undoes what came after it.
+fn undo_savepoint() -> String {
+    format!("ROLLBACK TO SAVEPOINT {CURSOR}; RELEASE SAVEPOINT {CURSOR}")
 }
 
 fn rejected(message: &str) -> PgFail {

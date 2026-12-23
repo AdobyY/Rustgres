@@ -45,7 +45,7 @@ picture.
 
 | # | Defect | Where | Fixed with |
 |---|---|---|---|
-| 1 | Applying edits and explaining run inside the request. If the browser disconnects, the work can stop after `BEGIN` while the session still believes that no transaction is open, and later writes can be lost. The gap is confirmed, the trigger is suspected | `http/tabs.rs`, `pg/session.rs` | Stage 0 |
+| 1 | Applying edits and explaining run inside the request. If the browser disconnects, the work can stop after `BEGIN` while the session still believes that no transaction is open, and later writes can be lost. Reproduced on Postgres 15 and 19 | `http/tabs.rs`, `pg/session.rs` | Stage 0 |
 | 2 | Cancelling between two statements of a script has no effect | `pg/session.rs` | Stage 0 |
 | 3 | The upgrade to version 2 of the stored data runs for every older version, so adding version 3 would fail on existing data | `store/upgrade.rs` | Stage 0 |
 | 4 | Copying several cells copies the old value of a cell that is staged as NULL. A large copy may contain blanks (suspected) | `Grid.svelte`, `grid/pages.ts` | Stage 0 |
