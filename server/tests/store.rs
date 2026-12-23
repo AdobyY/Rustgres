@@ -352,6 +352,24 @@ fn data_from_a_newer_release_is_refused() {
     assert!(message.contains("newer version"), "{message}");
 }
 
+/// A later version may add columns, which must not change what is saved in the present ones.
+#[test]
+fn saving_names_the_columns_it_fills() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Store::open(dir.path(), KEY).unwrap());
+    let db = rusqlite::Connection::open(dir.path().join("rustgres.db")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE tabs ADD COLUMN more TEXT; ALTER TABLE settings ADD COLUMN more TEXT",
+    )
+    .unwrap();
+    drop(db);
+    let store = Store::open(dir.path(), KEY).unwrap();
+    assert_eq!(store.save_tab(&tab("t", "one", 0)).unwrap(), SaveTab::Saved { revision: 1 });
+    assert_eq!(store.list_tabs().unwrap(), [tab("t", "one", 1)]);
+    store.set_setting("theme", "dark").unwrap();
+    assert_eq!(store.setting("theme").unwrap().as_deref(), Some("dark"));
+}
+
 #[test]
 fn stale_revision_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();

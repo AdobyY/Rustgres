@@ -16,7 +16,7 @@ Blocked. Each pull request updates its own row.
 | Audit, roadmap and architecture | High | `docs/roadmap-and-audit` | | Ready for review | | None needed |
 | Finish or undo work when the browser leaves | Critical | `fix/abandoned-transactions` | | Ready for review | | Server |
 | Cancel between the statements of a script | High | `fix/cancel-between-statements` | | Ready for review | Previous row | Server |
-| Upgrade stored data one version at a time | High | `fix/store-upgrade-steps` | | Planned | | Server |
+| Upgrade stored data one version at a time | High | `fix/store-upgrade-steps` | | Ready for review | | Server |
 | Copy staged NULLs and large selections correctly | High | `fix/grid-copy` | | Planned | | Unit, browser |
 
 ## Phase 1: everyday use

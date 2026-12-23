@@ -4,7 +4,17 @@ use super::{Result, StoreError, history::hide};
 use crate::sql::mask_secrets;
 use rusqlite::{Connection, Transaction, params};
 
-const VERSION: i64 = 2;
+/// What each version changes, in order. The first one creates the tables. Released steps must stay
+/// as they are: a change to the tables is a new step at the end.
+const STEPS: &[Step] = &[
+    |tx| Ok(tx.execute_batch(VERSION_1)?),
+    |tx| {
+        tx.execute_batch(VERSION_2)?;
+        mask_history(tx)
+    },
+];
+
+type Step = fn(&Transaction) -> Result<()>;
 
 const VERSION_1: &str = "
 CREATE TABLE connections (
@@ -45,24 +55,28 @@ CREATE TABLE saved_queries (
 ) STRICT;
 ";
 
-/// Does all of it or, if anything fails, none of it.
 pub fn run(db: &mut Connection) -> Result<()> {
-    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version == VERSION {
+    take(STEPS, db)
+}
+
+/// Takes the steps that the data has not been through yet. Does all of them or, if anything fails,
+/// none of them.
+fn take(steps: &[Step], db: &mut Connection) -> Result<()> {
+    let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let latest = steps.len() as u32;
+    if version == latest {
         return Ok(());
     }
-    if version > VERSION {
+    let Some(missing) = steps.get(version as usize..) else {
         return Err(StoreError::Other(
             "The saved data was written by a newer version of Rustgres.".into(),
         ));
-    }
+    };
     let tx = db.transaction()?;
-    if version < 1 {
-        tx.execute_batch(VERSION_1)?;
+    for step in missing {
+        step(&tx)?;
     }
-    tx.execute_batch(VERSION_2)?;
-    mask_history(&tx)?;
-    tx.pragma_update(None, "user_version", VERSION)?;
+    tx.pragma_update(None, "user_version", latest)?;
     tx.commit()?;
     if version == 1 {
         // The file still holds the old text in pages that are no longer used. The upgrade itself
@@ -86,4 +100,38 @@ fn mask_history(tx: &Transaction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(db: &Connection) -> i64 {
+        db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn data_of_every_version_takes_only_the_steps_it_lacks() {
+        let next: Step =
+            |tx| Ok(tx.execute_batch("ALTER TABLE saved_queries ADD COLUMN next TEXT")?);
+        let steps = [STEPS, &[next]].concat();
+        for from in 0..=steps.len() {
+            let mut db = Connection::open_in_memory().unwrap();
+            take(&steps[..from], &mut db).unwrap();
+            assert_eq!(version(&db), from as i64);
+            take(&steps, &mut db).unwrap();
+            assert_eq!(version(&db), steps.len() as i64);
+            db.execute_batch("SELECT next FROM saved_queries").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_step_undoes_the_ones_before_it() {
+        let broken: Step = |tx| Ok(tx.execute_batch("ALTER TABLE nowhere ADD COLUMN a TEXT")?);
+        let mut db = Connection::open_in_memory().unwrap();
+        take(&STEPS[..1], &mut db).unwrap();
+        assert!(take(&[STEPS, &[broken]].concat(), &mut db).is_err());
+        assert_eq!(version(&db), 1);
+        assert!(db.execute_batch("SELECT * FROM saved_queries").is_err());
+    }
 }
