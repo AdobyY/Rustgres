@@ -31,6 +31,27 @@ test("commands are found, run and left with the keyboard", async ({ workspace: p
   await expect(page.getByText("No matches")).toBeVisible();
 });
 
+test("the palette opens again right after it was closed", async ({ workspace: page }) => {
+  await editor(page).fill("select 1");
+  await page.keyboard.press("Control+k");
+  const search = page.getByRole("combobox", { name: "Search commands" });
+  await expect(search).toBeFocused();
+  // The browser reports that a dialog was closed a little later. Press the keys just before that.
+  await page.getByRole("dialog", { name: "Search commands" }).evaluate((dialog) => {
+    dialog.addEventListener("close", () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", code: "KeyK", ctrlKey: true }));
+    }, { capture: true, once: true });
+  });
+  await page.keyboard.press("Escape");
+  await expect(search).toBeFocused();
+  await page.keyboard.type("new");
+  await expect(search).toHaveValue("new");
+  await page.keyboard.press("Escape");
+  await expect(search).toHaveCount(0);
+  await expect(editor(page)).toBeFocused();
+  await expect(editor(page)).toHaveText("select 1");
+});
+
 test("every shortcut is listed", async ({ workspace: page }) => {
   await page.keyboard.press("Control+k");
   const all = await page.getByRole("listbox").textContent();
