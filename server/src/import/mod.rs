@@ -1,6 +1,7 @@
 //! Reads rows from a file that arrives in parts.
 
 pub mod csv;
+mod json;
 
 use serde::Deserialize;
 use std::mem;
@@ -111,9 +112,33 @@ impl Table {
     }
 }
 
+enum Parser {
+    Csv(Box<csv::Parser>),
+    Json(json::List),
+    Jsonl(json::Lines),
+}
+
+impl Parser {
+    fn push(&mut self, part: &[u8], table: &mut Table) -> Result<(), Broken> {
+        match self {
+            Parser::Csv(parser) => parser.push(part, table),
+            Parser::Json(parser) => parser.push(part, table),
+            Parser::Jsonl(parser) => parser.push(part, table),
+        }
+    }
+
+    fn finish(&mut self, table: &mut Table) -> Result<(), Broken> {
+        match self {
+            Parser::Csv(parser) => parser.finish(table),
+            Parser::Json(parser) => parser.finish(table),
+            Parser::Jsonl(parser) => parser.finish(table),
+        }
+    }
+}
+
 /// Reads one file. The bytes must be UTF-8.
 pub struct Reader {
-    parser: csv::Parser,
+    parser: Parser,
     table: Table,
     /// How much of the byte order mark was found.
     mark: usize,
@@ -124,8 +149,9 @@ impl Reader {
     /// Fails when the options contradict each other.
     pub fn new(format: &Format) -> Result<Reader, String> {
         let parser = match format {
-            Format::Csv(options) => csv::Parser::new(options)?,
-            Format::Json | Format::Jsonl => return Err("JSON cannot be read yet.".into()),
+            Format::Csv(options) => Parser::Csv(Box::new(csv::Parser::new(options)?)),
+            Format::Json => Parser::Json(json::List::new()),
+            Format::Jsonl => Parser::Jsonl(json::Lines::new()),
         };
         Ok(Reader { parser, table: Table::default(), mark: 0, broken: None })
     }

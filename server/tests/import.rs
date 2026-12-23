@@ -331,3 +331,254 @@ fn a_delimiter_is_guessed() {
     assert_eq!(guess("\u{feff}\r\n\"a,b\";c"), ';');
     assert_eq!(guess_delimiter(b"\"a,b\";c,d", None), ',');
 }
+
+fn number(text: &str) -> Value {
+    Value::Number(text.into())
+}
+
+/// Reads a text that is broken from some line on.
+fn broken(format: &Format, text: &str) -> Broken {
+    read(format, text.as_bytes()).2.unwrap_or_else(|| panic!("{text} is not broken"))
+}
+
+#[test]
+fn json_values() {
+    let (columns, rows) = read_all(
+        &Format::Json,
+        "\u{feff}[\n {\"t\": \"a\\n\\u00e9 \\ud83e\\udd80 🦀\\\"\", \"n\": 1, \"b\": true, \"f\":false,\
+         \"z\": null, \"o\": {\"k\" : [1, \"}\\n\"]}, \"l\": [ 1.0,2 ] }\r\n]\n",
+    );
+    assert_eq!(columns, ["t", "n", "b", "f", "z", "o", "l"]);
+    let values = [
+        text("a\né 🦀 🦀\""),
+        number("1"),
+        Value::Bool(true),
+        Value::Bool(false),
+        Value::Null,
+        Value::Json("{\"k\" : [1, \"}\\n\"]}".into()),
+        Value::Json("[ 1.0,2 ]".into()),
+    ];
+    assert_eq!(rows, [row(1, 2, &values)]);
+}
+
+#[test]
+fn numbers_keep_every_digit() {
+    let object = "{\"a\":12345678901234567890.123456789,\"b\":1e400,\"c\":-0.10}";
+    let values = [number("12345678901234567890.123456789"), number("1e400"), number("-0.10")];
+    assert_eq!(read_all(&Format::Json, &format!("[{object}]")).1, [row(1, 1, &values)]);
+    assert_eq!(read_all(&Format::Jsonl, object).1, [row(1, 1, &values)]);
+}
+
+#[test]
+fn columns_come_in_order_of_appearance() {
+    for (format, file) in [
+        (Format::Json, "[{\"b\":1},\n{\"a\":2,\"b\":3},\n{}]"),
+        (Format::Jsonl, "{\"b\":1}\n{\"a\":2,\"b\":3}\n{}"),
+    ] {
+        let (columns, rows) = read_all(&format, file);
+        assert_eq!(columns, ["b", "a"]);
+        assert_eq!(
+            rows,
+            [
+                row(1, 1, &[number("1")]),
+                row(2, 2, &[number("3"), number("2")]),
+                row(3, 3, &[Value::Null, Value::Null]),
+            ]
+        );
+    }
+}
+
+#[test]
+fn brackets_in_text_do_not_count() {
+    let (columns, rows) = read_all(
+        &Format::Json,
+        r#"[{"a":"}"},{"a":"]"},{"a":"{["},{"a":"\"}"},{"a":"\\"},{"}\"":"\\\"]"}]"#,
+    );
+    assert_eq!(columns, ["a", "}\""]);
+    assert_eq!(
+        rows,
+        [
+            row(1, 1, &[text("}")]),
+            row(2, 1, &[text("]")]),
+            row(3, 1, &[text("{[")]),
+            row(4, 1, &[text("\"}")]),
+            row(5, 1, &[text("\\")]),
+            row(6, 1, &[Value::Null, text("\\\"]")]),
+        ]
+    );
+}
+
+#[test]
+fn json_lines() {
+    let (columns, rows) =
+        read_all(&Format::Jsonl, "\r\n{\"a\":1}\r\n\r\n \t\n {\"a\": 2} \r{\"a\":3}");
+    assert_eq!(columns, ["a"]);
+    assert_eq!(
+        rows,
+        [row(1, 2, &[number("1")]), row(2, 5, &[number("2")]), row(3, 6, &[number("3")])]
+    );
+    assert_eq!(read_all(&Format::Jsonl, ""), (vec![], vec![]));
+}
+
+#[test]
+fn a_bad_line_is_one_invalid_row() {
+    let (columns, rows) = read_all(
+        &Format::Jsonl,
+        "{\"a\":1}\n{\"b\":\n5\n[1]\n{\"c\":1}{}\n{\"d\":1,}\n{\"a\":2}\n",
+    );
+    assert_eq!(columns, ["a"]);
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows[0], row(1, 1, &[number("1")]));
+    let reasons: Vec<_> =
+        rows[1..6].iter().map(|row| (row.number, row.line, reason(row))).collect();
+    assert_eq!(
+        reasons,
+        [
+            (2, 2, "The line is not valid JSON."),
+            (3, 3, "The line holds JSON, but not an object."),
+            (4, 4, "The line holds JSON, but not an object."),
+            (5, 5, "The line is not valid JSON."),
+            (6, 6, "The line is not valid JSON."),
+        ]
+    );
+    assert_eq!(rows[6], row(7, 7, &[number("2")]));
+}
+
+#[test]
+fn a_repeated_name_makes_a_row_invalid() {
+    for (format, file) in [
+        (Format::Json, "[{\"a\":1,\"a\":2},{\"b\":1,\"\\u0062\":null},{\"c\":3}]"),
+        (Format::Jsonl, "{\"a\":1,\"a\":2}\n{\"b\":1,\"\\u0062\":null}\n{\"c\":3}"),
+    ] {
+        let (columns, rows) = read_all(&format, file);
+        // An invalid row adds no columns.
+        assert_eq!(columns, ["c"]);
+        assert_eq!(reason(&rows[0]), "The name \"a\" appears twice in the row.");
+        assert_eq!(reason(&rows[1]), "The name \"b\" appears twice in the row.");
+        assert_eq!(rows[2].values, Ok(vec![number("3")]));
+    }
+}
+
+#[test]
+fn json_must_be_a_list_of_objects() {
+    let line = |text| broken(&Format::Json, text).line;
+    let first = broken(&Format::Json, "\n{\"a\":1}");
+    assert_eq!(first.line, 2);
+    assert!(first.message.contains("JSONL"), "{}", first.message);
+    assert_eq!(line("[1]"), 1);
+    assert_eq!(line("[\n{}\n{}]"), 3);
+    assert_eq!(line("[{},\r\n]"), 2);
+    assert_eq!(line("[{}]\r\rx"), 3);
+    assert_eq!(line("[{}\n"), 2);
+    assert_eq!(line("[{\"a\":\n\n"), 3);
+    assert_eq!(line("["), 1);
+    assert_eq!(line("[{},"), 1);
+    assert_eq!(line(""), 1);
+    assert_eq!(line("[,{}]"), 1);
+}
+
+#[test]
+fn a_mistake_in_a_json_list_names_its_line() {
+    let (columns, rows, broken) =
+        read(&Format::Json, b"[{\"a\":1},\r\n{\"a\":\r\n2,\r\"b\"\n:\n x}]");
+    assert_eq!(columns, ["a"]);
+    assert_eq!(rows, [row(1, 1, &[number("1")])]);
+    assert_eq!(broken.unwrap().line, 6);
+    let line = |text| self::broken(&Format::Json, text).line;
+    assert_eq!(line("[{\n\"a\":[1}]\n]"), 2);
+    assert_eq!(line("[{\"a\":\"\n\"}]"), 1);
+    assert_eq!(line("[{\"a\":-\n}]"), 1);
+}
+
+#[test]
+fn an_empty_list_has_no_rows() {
+    for list in ["[]", "[ ]", "\n[\n]\n"] {
+        assert_eq!(read_all(&Format::Json, list), (vec![], vec![]));
+    }
+}
+
+#[test]
+fn an_empty_object_is_a_row() {
+    let (columns, rows) = read_all(&Format::Json, "[{}, {\"a\":1}]");
+    assert_eq!(columns, ["a"]);
+    assert_eq!(rows, [row(1, 1, &[]), row(2, 1, &[number("1")])]);
+}
+
+#[test]
+fn json_rows_have_limits() {
+    let part = "x".repeat(64 * 1024);
+    for (format, start) in [(Format::Json, "[{},\n{\"a\":\""), (Format::Jsonl, "{}\n{\"a\":\"")] {
+        let mut reader = Reader::new(&format).unwrap();
+        assert_eq!(reader.push(start.as_bytes()).unwrap(), [row(1, 1, &[])]);
+        let parts = 2 * MAX_ROW / part.len();
+        let error = (0..parts).find_map(|i| Some((i, reader.push(part.as_bytes()).err()?)));
+        let (read, error) = error.unwrap();
+        assert_eq!((read, error.line), (MAX_ROW / part.len() - 1, 2));
+        assert!(error.message.contains("16 MB"), "{}", error.message);
+        assert_eq!(reader.finish(), Err(error));
+    }
+
+    // Four rows with 400 names each are allowed, and one more name is not.
+    let objects: Vec<String> = (0..4)
+        .map(|row| {
+            let names: Vec<_> = (0..400).map(|i| format!("\"{}\":0", row * 400 + i)).collect();
+            format!("{{{}}}", names.join(","))
+        })
+        .chain(["{\"1\":1}".into(), "{\"1\":2,\"more\":3}".into()])
+        .collect();
+    let list = format!("[{}]", objects.join(",\n"));
+    for (format, file) in [(Format::Json, list), (Format::Jsonl, objects.join("\n"))] {
+        for size in [1, 1000, file.len()] {
+            let (columns, rows, broken) = read_parts(&format, file.as_bytes().chunks(size));
+            assert_eq!((columns.len(), rows.len()), (MAX_COLUMNS, 5));
+            let broken = broken.unwrap();
+            assert_eq!(broken.line, 6);
+            assert!(broken.message.contains("1600 columns"), "{}", broken.message);
+        }
+    }
+}
+
+#[test]
+fn the_limit_of_a_json_row_is_exact() {
+    let object = |size: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(size - 8));
+    for (size, fits) in [(MAX_ROW, true), (MAX_ROW + 1, false)] {
+        let list = format!("[{}]", object(size));
+        for (format, file) in [(Format::Json, list), (Format::Jsonl, object(size) + "\n")] {
+            for part in [file.len(), 64 * 1024 - 1] {
+                let (_, rows, broken) = read_parts(&format, file.as_bytes().chunks(part));
+                assert_eq!((rows.len() == 1, broken.is_none()), (fits, fits));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_zero_character_in_json_is_invalid() {
+    let objects =
+        [r#"{"a":"x\u0000"}"#, r#"{"b\u0000":1}"#, r#"{"a":"\ud83e"}"#, r#"{"a":"\\u0000"}"#];
+    for (format, file) in
+        [(Format::Json, format!("[{}]", objects.join(","))), (Format::Jsonl, objects.join("\n"))]
+    {
+        let (columns, rows) = read_all(&format, &file);
+        assert_eq!(columns, ["a"]);
+        assert_eq!(
+            reason(&rows[0]),
+            "The value of \"a\" holds a zero character, which Postgres cannot store."
+        );
+        assert_eq!(reason(&rows[1]), "A name holds a zero character, which Postgres cannot store.");
+        assert_eq!(
+            reason(&rows[2]),
+            "The value of \"a\" holds half of a character, which Postgres cannot store."
+        );
+        assert_eq!(rows[3].values, Ok(vec![text("\\u0000")]));
+    }
+}
+
+#[test]
+fn json_must_be_utf8() {
+    let (_, rows, broken) = read(&Format::Json, b"[{\"a\":1},\n{\"a\":\"\xff\"}]");
+    assert_eq!((rows.len(), broken.unwrap().line), (1, 2));
+    // The encoding of the whole file is wrong, not only this line.
+    let (_, rows, broken) = read(&Format::Jsonl, b"{\"a\":1}\n{\"a\":\"\xff\"}\n{\"a\":2}");
+    assert_eq!((rows.len(), broken.unwrap().line), (1, 2));
+}
