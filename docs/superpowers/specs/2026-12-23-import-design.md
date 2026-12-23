@@ -107,6 +107,8 @@ An import has its own connection, so tabs stay usable, and one transaction:
 that foreign keys and triggers apply. **Upsert** uses `ON CONFLICT` on a chosen
 primary key or unique constraint, and either updates the row or leaves it.
 
+- Postgres rounds a number with more decimals than its column keeps, and does not
+  call that an error. The preview warns about it.
 - An invalid row stops the import, unless the user chose to skip such rows. The
   result then lists the first 1,000, with their total.
 - A constraint that fails always stops the import.
