@@ -24,7 +24,10 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{convert::Infallible, sync::Arc};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 
 /// Events waiting for a slow browser.
 const QUEUE: usize = 64;
@@ -235,7 +238,7 @@ pub async fn apply_edits(
         return Err(ApiError::new(StatusCode::CONFLICT, "sql_changed", message));
     }
     let session = app.sessions.get_or_open(&id, &config).await?;
-    let (index, error) = match session.apply(&sql).await {
+    let (index, error) = match to_the_end(async move { session.apply(&sql).await }).await? {
         Ok(()) => return Ok(StatusCode::NO_CONTENT.into_response()),
         Err(ApplyFail::Error { index, error }) => (index, ApiError::from(*error)),
         Err(ApplyFail::Conflict { index }) => {
@@ -267,8 +270,21 @@ pub async fn explain(
 ) -> Result<Json<Value>> {
     let config = resolve(&app, &body.connection_id).await?;
     let session = app.sessions.reopen(&id, &config, body.options.reconnect).await?;
-    let plan = session.explain(&body.statement, body.analyze).await?;
+    let (mut reply, plan) = oneshot::channel();
+    tokio::spawn(async move {
+        let plan = session.explain(&body.statement, body.analyze, reply.closed()).await;
+        let _ = reply.send(plan);
+    });
+    let plan = plan.await.map_err(|e| ApiError::internal(e.to_string()))??;
     Ok(Json(json!({ "plan": plan })))
+}
+
+/// Finishes work on a session even when the browser disconnects, which drops the request's own
+/// future. Work that stops halfway can leave a transaction open that the session does not know of.
+async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(work).await.map_err(|e| ApiError::internal(e.to_string()))
 }
 
 /// Opens the tab's session without running anything.
@@ -330,7 +346,8 @@ pub async fn count(
     State(app): State<AppState>,
     Path((id, result)): Path<(String, u64)>,
 ) -> Result<Json<Value>> {
-    let count = session(&app, &id)?.count(result).await?;
+    let session = session(&app, &id)?;
+    let count = to_the_end(async move { session.count(result).await }).await??;
     Ok(Json(json!({ "count": count })))
 }
 
@@ -345,7 +362,8 @@ pub async fn cell(
     Path((id, result)): Path<(String, u64)>,
     Query(at): Query<CellAt>,
 ) -> Result<Json<Value>> {
-    let value = session(&app, &id)?.cell(result, at.row, at.column).await?;
+    let session = session(&app, &id)?;
+    let value = to_the_end(async move { session.cell(result, at.row, at.column).await }).await??;
     Ok(Json(json!({ "value": value })))
 }
 
