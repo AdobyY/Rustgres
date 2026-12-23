@@ -9,7 +9,11 @@ use rustgres::pg::{
     session::{Options, Session},
 };
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
 
 async fn run_with(s: &Session, script: &str, options: Options) -> Output {
     collect(|out| s.run(script, options, out)).await
@@ -87,6 +91,61 @@ async fn a_cancelled_statement_is_told_apart_from_a_failure() {
         // A limit that the user set in Postgres is not a cancel.
         let out = run(&s, "set statement_timeout = 100; select pg_sleep(30)").await;
         assert_eq!(out.one("failed")["error"]["kind"], "sql");
+    })
+    .await;
+}
+
+/// Runs a script for a reader that takes nothing until the cancel has been sent. The script then
+/// waits for the reader, so Postgres is idle when the cancel arrives.
+async fn cancel_while_waiting(s: &Arc<Session>, script: &'static str, read: usize) -> Output {
+    let (sender, mut receiver) = mpsc::channel(1);
+    let session = s.clone();
+    tokio::spawn(async move { session.run(script, Options::default(), sender).await });
+    let mut values = Vec::new();
+    let mut next = async || receiver.recv().await.map(|event| event.to_line());
+    let parse = |line: Vec<u8>| serde_json::from_slice(&line).unwrap();
+    for _ in 0..read {
+        values.push(parse(next().await.unwrap()));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.cancel().await.unwrap();
+    // The request has been sent, but Postgres may take a moment to act on it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Some(line) = next().await {
+        values.push(parse(line));
+    }
+    Output(values)
+}
+
+#[tokio::test]
+async fn cancelling_between_statements_stops_the_script() {
+    both(|db| async move {
+        let s = db.session().await;
+        // Reading as far as the row leaves the script waiting to announce the second statement.
+        let script = "select 1; create table made(); create table too()";
+        let out = cancel_while_waiting(&s, script, 3).await;
+        let failed = out.one("failed");
+        assert_eq!((&failed["index"], &failed["error"]["kind"]), (&json!(1), &json!("cancelled")));
+        assert_eq!(out.all("done").len(), 1);
+        let made = run(&s, "select to_regclass('made'), to_regclass('too')").await.ok();
+        assert_eq!(made.rows(), [&json!([null, null])]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancelling_between_the_steps_of_a_statement_stops_it() {
+    both(|db| async move {
+        let s = db.session().await;
+        let slow = "create function slow() returns int stable language plpgsql
+                    as $$ begin perform pg_sleep(30); return 1; end $$";
+        run(&s, slow).await.ok();
+        let started = Instant::now();
+        // The query is declared, and its first row is not asked for yet.
+        let out = cancel_while_waiting(&s, "select slow()", 0).await;
+        assert_eq!(out.one("failed")["error"]["kind"], "cancelled");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        run(&s, "select 1").await.ok();
     })
     .await;
 }
