@@ -1,6 +1,7 @@
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod import;
 pub mod pg;
 pub mod sql;
 pub mod store;
