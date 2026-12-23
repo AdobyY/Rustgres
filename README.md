@@ -301,18 +301,23 @@ You need Docker and Node 26. Cargo runs in a container.
 
 ```sh
 docker compose -f compose.test.yaml up -d --wait pg15 pg19
-docker compose -f compose.test.yaml run --rm cargo test
 
 cd web
 npm ci
 npm run check && npm test
 npm run build && npx playwright install chromium
-docker compose -f ../compose.test.yaml run --rm cargo build
-docker compose -f ../compose.test.yaml up -d --force-recreate app
-npm run e2e
+cd ..
 
-cd .. && node scripts/budgets.mjs
+docker compose -f compose.test.yaml run --rm cargo test
+docker compose -f compose.test.yaml run --rm cargo build
+docker compose -f compose.test.yaml up -d --force-recreate app
+cd web && npm run e2e && cd ..
+
+node scripts/budgets.mjs
 ```
+
+Build the interface before the server tests, because one of them checks how the
+server delivers it.
 
 `node scripts/screenshots.mjs` draws the pictures on this page again from the
 made-up shop in `scripts/sample.sql`. `node scripts/icons.mjs` draws the icons
@@ -320,7 +325,8 @@ from the logo. The colours, type and spacing are described in
 [docs/brand/DESIGN.md](docs/brand/DESIGN.md).
 
 `server/` is the Rust server, `web/` is the Svelte interface that it embeds, and
-`site/` is the website.
+`site/` is the website. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how
+they work, and [docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned.
 
 To release a version, set it in `server/Cargo.toml`, run `cargo check` so that
 `Cargo.lock` follows, commit, and push a tag such as `v0.1.0`. If all checks
