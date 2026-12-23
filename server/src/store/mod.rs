@@ -247,7 +247,10 @@ impl Store {
         }
         let revision = tab.revision + 1;
         tx.execute(
-            "INSERT OR REPLACE INTO tabs VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO tabs (id, connection_id, title, sql, position, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (id) DO UPDATE SET
+                connection_id = ?2, title = ?3, sql = ?4, position = ?5, revision = ?6",
             params![tab.id, tab.connection_id, tab.title, tab.sql, tab.position, revision],
         )?;
         tx.commit()?;
@@ -267,7 +270,11 @@ impl Store {
     }
 
     pub fn set_setting(&self, name: &str, value: &str) -> Result<()> {
-        self.db().execute("INSERT OR REPLACE INTO settings VALUES (?1, ?2)", [name, value])?;
+        self.db().execute(
+            "INSERT INTO settings (name, value) VALUES (?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET value = ?2",
+            [name, value],
+        )?;
         Ok(())
     }
 }
