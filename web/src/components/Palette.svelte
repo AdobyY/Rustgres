@@ -5,6 +5,7 @@
   import { app } from "../lib/app.svelte";
   import type { CatalogObject } from "../lib/catalog.svelte";
   import { commands, shortcutText } from "../lib/commands";
+  import { closing } from "../lib/dialog";
   import { openPast } from "../lib/run.svelte";
   import { tabs } from "../lib/tabs.svelte";
 
@@ -24,7 +25,6 @@
   const uid = $props.id();
   let dialog: HTMLDialogElement;
   let list: HTMLUListElement;
-  let closed = false;
   let q = $state("");
   let active = $state(0);
   let loaded = $state.raw<Item[] | null>(null);
@@ -98,12 +98,7 @@
     }));
   }
 
-  function close() {
-    // The close event comes later, when another list may be open.
-    closed = true;
-    app.palette = null;
-    dialog.close();
-  }
+  const { close, events } = closing(() => dialog, () => (app.palette = null));
 
   function choose(item: Item | undefined) {
     if (!item || item.disabled) return;
@@ -126,11 +121,7 @@
 <dialog
   bind:this={dialog}
   aria-label={labels[mode]}
-  oncancel={(event) => {
-    event.preventDefault();
-    close();
-  }}
-  onclose={() => closed || (app.palette = null)}
+  {...events}
   onclick={(event) => event.target === dialog && close()}
 >
   <input

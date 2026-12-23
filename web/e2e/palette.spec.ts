@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
+import { justBeforeClosed } from "./helpers";
 
 const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
 const options = (page: Page) => page.getByRole("listbox").getByRole("option");
@@ -36,12 +37,7 @@ test("the palette opens again right after it was closed", async ({ workspace: pa
   await page.keyboard.press("Control+k");
   const search = page.getByRole("combobox", { name: "Search commands" });
   await expect(search).toBeFocused();
-  // The browser reports that a dialog was closed a little later. Press the keys just before that.
-  await page.getByRole("dialog", { name: "Search commands" }).evaluate((dialog) => {
-    dialog.addEventListener("close", () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", code: "KeyK", ctrlKey: true }));
-    }, { capture: true, once: true });
-  });
+  await justBeforeClosed(page.getByRole("dialog", { name: "Search commands" }), { code: "KeyK", ctrlKey: true });
   await page.keyboard.press("Escape");
   await expect(search).toBeFocused();
   await page.keyboard.type("new");
@@ -50,6 +46,13 @@ test("the palette opens again right after it was closed", async ({ workspace: pa
   await expect(search).toHaveCount(0);
   await expect(editor(page)).toBeFocused();
   await expect(editor(page)).toHaveText("select 1");
+});
+
+test("the palette can be chosen in the palette", async ({ workspace: page }) => {
+  await command(page, "Search commands");
+  const search = page.getByRole("combobox", { name: "Search commands" });
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue("");
 });
 
 test("every shortcut is listed", async ({ workspace: page }) => {
