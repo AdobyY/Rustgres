@@ -194,8 +194,41 @@ fn uuid(text: &str) -> Option<Kind> {
 fn json(text: &str) -> Option<Kind> {
     let right = text.starts_with(['{', '['])
         && text.ends_with(['}', ']'])
-        && serde_json::from_str::<Storable>(text).is_ok();
+        && serde_json::from_str::<Storable>(text).is_ok()
+        && numbers_fit(text);
     right.then_some(Kind::Jsonb)
+}
+
+/// Whether `jsonb` can hold every number in valid JSON. It keeps them as `numeric`.
+fn numbers_fit(json: &str) -> bool {
+    let mut rest = json;
+    while let Some(start) = rest.find(|c: char| matches!(c, '"' | '-' | '0'..='9')) {
+        let (_, found) = rest.split_at(start);
+        rest = match found.strip_prefix('"') {
+            Some(text) => after_text(text),
+            None => {
+                let is_part = |c: char| matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E');
+                let end = found.find(|c| !is_part(c)).unwrap_or(found.len());
+                let (digits, after) = found.split_at(end);
+                if number(digits).is_none() {
+                    return false;
+                }
+                after
+            }
+        };
+    }
+    true
+}
+
+/// What follows the closing quote of a JSON text.
+fn after_text(text: &str) -> &str {
+    let mut escaped = false;
+    let end = text.find(|c| {
+        let closes = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        closes
+    });
+    end.and_then(|end| text.get(end + 1..)).unwrap_or_default()
 }
 
 /// JSON of which `jsonb` keeps everything: no name twice in one object, and no zero character.

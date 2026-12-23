@@ -12,6 +12,9 @@ pub const MAX_COLUMNS: usize = 1600;
 /// The most bytes in one row, so that a forgotten quote cannot fill the memory.
 pub const MAX_ROW: usize = 16 * 1024 * 1024;
 
+/// The most bytes in all names of a JSON file, because they stay in memory.
+const MAX_NAMES: usize = 1024 * 1024;
+
 const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -90,6 +93,11 @@ impl Broken {
             line,
             format!("The file has more than {MAX_COLUMNS} columns, which Postgres does not allow."),
         )
+    }
+
+    fn names_too_large(line: u64) -> Broken {
+        let limit = MAX_NAMES / 1024 / 1024;
+        Broken::new(line, format!("The names in the file take more than {limit} MB."))
     }
 
     fn not_utf8(line: u64) -> Broken {

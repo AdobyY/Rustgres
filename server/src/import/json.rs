@@ -1,9 +1,9 @@
 //! Reads the objects of a JSON list, or of the lines of a JSONL file.
 
-use super::{Broken, MAX_COLUMNS, MAX_ROW, Table, Value};
+use super::{Broken, MAX_COLUMNS, MAX_NAMES, MAX_ROW, Table, Value};
 use serde::{
     Deserialize, Deserializer,
-    de::{MapAccess, Visitor},
+    de::{IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::value::RawValue;
 use std::{borrow::Cow, collections::HashMap, fmt};
@@ -45,17 +45,17 @@ impl Lines {
 
     fn end_line(&mut self, end: &[u8], table: &mut Table) -> Result<(), Broken> {
         let line = join(&mut self.rest, end, self.line)?;
-        if !line.trim_ascii().is_empty() {
+        if line.iter().any(|byte| !matches!(byte, b' ' | b'\t')) {
             let text = str::from_utf8(line).map_err(|_| Broken::not_utf8(self.line))?;
             match self.objects.read(text, self.line, table) {
-                Err(Mistake::Json(error)) => {
-                    let message = match error.is_data() {
+                Err(Mistake::Json(_)) => {
+                    let message = match serde_json::from_str::<IgnoredAny>(text).is_ok() {
                         true => "The line holds JSON, but not an object.",
                         false => "The line is not valid JSON.",
                     };
                     table.add(self.line, Err(message.into()));
                 }
-                Err(Mistake::Columns) => return Err(Broken::too_many_columns(self.line)),
+                Err(Mistake::Names(broken)) => return Err(broken),
                 Ok(()) => {}
             }
         }
@@ -215,7 +215,7 @@ impl List {
                 let line = self.line + line_breaks(before_mistake(text, &error));
                 Broken::new(line, "The JSON is not valid here.")
             }
-            Mistake::Columns => Broken::too_many_columns(self.line),
+            Mistake::Names(broken) => broken,
         })?;
         self.line += line_breaks(object);
         self.rest.clear();
@@ -263,14 +263,16 @@ fn before_mistake<'a>(text: &'a str, error: &serde_json::Error) -> &'a [u8] {
 /// Why no row could be added.
 enum Mistake {
     Json(serde_json::Error),
-    /// There are too many.
-    Columns,
+    /// There are too many names, or they are too long.
+    Names(Broken),
 }
 
 /// Turns objects into rows, and remembers which column each name has.
 #[derive(Default)]
 struct Objects {
     places: HashMap<String, usize>,
+    /// How many bytes all names take.
+    size: usize,
 }
 
 impl Objects {
@@ -304,11 +306,15 @@ impl Objects {
         })
         .map_err(Mistake::Json)?;
         if too_many {
-            return Err(Mistake::Columns);
+            return Err(Mistake::Names(Broken::too_many_columns(line)));
         }
         if let Some(reason) = invalid {
             table.add(line, Err(reason));
             return Ok(());
+        }
+        self.size += added.keys().map(|name| name.len()).sum::<usize>();
+        if self.size > MAX_NAMES {
+            return Err(Mistake::Names(Broken::names_too_large(line)));
         }
         let mut added: Vec<_> = added.into_iter().collect();
         added.sort_unstable_by_key(|(_, place)| *place);

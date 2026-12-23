@@ -47,6 +47,8 @@ pub(super) struct Parser {
     /// How many bytes of the file the row takes.
     size: usize,
     line: u64,
+    /// How many empty lines came before a first row that is not a header.
+    empty: u64,
     row_line: u64,
     quote_line: u64,
     /// The byte before the next one. Tells whether an LF belongs to a CR.
@@ -96,6 +98,7 @@ impl Parser {
             quoted: false,
             size: 0,
             line: 1,
+            empty: 0,
             row_line: 1,
             quote_line: 1,
             last: 0,
@@ -136,6 +139,8 @@ impl Parser {
             // In one column an empty line is a NULL. Elsewhere it is no row.
             if self.state != State::Start || self.count > 0 || table.columns.len() == 1 {
                 self.end_row(table)?;
+            } else if table.columns.is_empty() && !self.header {
+                self.empty += 1;
             }
             self.line += 1;
             self.row_line = self.line;
@@ -278,17 +283,28 @@ impl Parser {
                 return Ok(());
             }
             *table.columns = unique(&vec![""; self.width]);
+            if self.width == 1 {
+                // Only now it is clear that they were rows.
+                (1..=self.empty).for_each(|line| table.add(line, Ok(vec![self.unquoted("")])));
+            }
         }
         let mut values = Vec::with_capacity(self.fields.len());
         for (text, field) in self.texts().zip(&self.fields) {
             let text = text.map_err(not_utf8)?;
-            values.push(match !field.quoted && text == self.null_text {
-                true => Value::Null,
-                false => Value::Text(text.to_owned()),
+            values.push(match field.quoted {
+                true => Value::Text(text.to_owned()),
+                false => self.unquoted(text),
             });
         }
         table.add(self.row_line, self.problem(table.columns).map_or(Ok(values), Err));
         Ok(())
+    }
+
+    fn unquoted(&self, text: &str) -> Value {
+        match text == self.null_text {
+            true => Value::Null,
+            false => Value::Text(text.to_owned()),
+        }
     }
 
     /// The kept values of the row.

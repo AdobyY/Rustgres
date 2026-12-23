@@ -680,7 +680,6 @@ fn values_that_would_change_are_text() {
         &["1", ""],
         &[" 1"],
         &["1 "],
-        // Postgres has no negative zero.
         &["1."],
         &[".5"],
         &["1e"],
@@ -786,4 +785,78 @@ fn an_export_is_read_back_unchanged() {
     let (_, read) = read_all(&csv(), &file);
     let values: Vec<_> = read.into_iter().map(|row| row.values.unwrap()).collect();
     assert_eq!(values, [[Value::Null], [text("1")], [Value::Null]]);
+}
+
+#[test]
+fn a_last_empty_value_needs_no_line_break() {
+    let (_, rows) = read_all(&csv(), "a,b\n1,");
+    assert_eq!(rows, [row(1, 2, &[text("1"), Value::Null])]);
+}
+
+#[test]
+fn empty_lines_at_the_start_are_rows_in_one_column() {
+    let (_, rows) = read_all(&without_header(), "\n\r\n1\n\n2\n");
+    let expected = [Value::Null, Value::Null, text("1"), Value::Null, text("2")];
+    let expected: Vec<Row> = (1..).zip(expected).map(|(n, value)| row(n, n, &[value])).collect();
+    assert_eq!(rows, expected);
+
+    // With more columns, or before names, they are nothing.
+    let (_, rows) = read_all(&without_header(), "\n1,2\n");
+    assert_eq!(rows, [row(1, 2, &[text("1"), text("2")])]);
+    let (columns, rows) = read_all(&csv(), "\n\na\n1\n");
+    assert_eq!((&columns[..], rows), (&["a".to_owned()][..], vec![row(1, 4, &[text("1")])]));
+}
+
+#[test]
+fn lines_are_counted_in_objects_of_several_lines() {
+    let file = "[\n  {\n    \"a\": 1\r\n  },\n  {\n    \"a\": 2\n  }\n]\n";
+    let (_, rows) = read_all(&Format::Json, file);
+    assert_eq!(rows, [row(1, 2, &[number("1")]), row(2, 5, &[number("2")])]);
+    let broken = |file: &str| read(&Format::Json, file.as_bytes()).2.unwrap();
+    let mistake = broken("[\n{\n\"a\": 1,\n\"b\": x,\n\"c\": 3\n}\n]");
+    assert_eq!(mistake, Broken { line: 4, message: "The JSON is not valid here.".into() });
+    assert_eq!(broken("[\n{\"a\":\n1").message, "The file ends inside an object.");
+    assert_eq!(broken(" \n").message, "The file is empty.");
+}
+
+#[test]
+fn a_line_says_what_is_wrong_with_it() {
+    let (_, rows) = read_all(&Format::Jsonl, "[1\n5 x\n[1]\n\u{c}\n \t\n5");
+    let reasons: Vec<_> = rows.iter().map(|row| (row.line, reason(row))).collect();
+    let (invalid, other) =
+        ("The line is not valid JSON.", "The line holds JSON, but not an object.");
+    assert_eq!(reasons, [(1, invalid), (2, invalid), (3, other), (4, invalid), (6, other)]);
+}
+
+#[test]
+fn an_open_quote_is_suspected_when_a_row_is_too_large() {
+    let mut reader = Reader::new(&csv()).unwrap();
+    reader.push(b"a,b\n1,\"", no_rows).unwrap();
+    let broken = reader.push("x".repeat(MAX_ROW).as_bytes(), no_rows).unwrap_err();
+    assert!(broken.message.contains("the quote opened on line 2"), "{}", broken.message);
+}
+
+#[test]
+fn json_names_have_a_limit_together() {
+    let mut reader = Reader::new(&Format::Jsonl).unwrap();
+    let line = |i: usize| format!("{{\"{i}{}\":1}}\n", "n".repeat(300_000));
+    for i in 0..3 {
+        reader.push(line(i).as_bytes(), |row| assert!(row.values.is_ok())).unwrap();
+    }
+    // Names that are known already take nothing more.
+    reader.push(line(0).as_bytes(), |row| assert!(row.values.is_ok())).unwrap();
+    let broken = reader.push(line(3).as_bytes(), no_rows).unwrap_err();
+    assert_eq!(broken.line, 5);
+    assert!(broken.message.contains("1 MB"), "{}", broken.message);
+}
+
+#[test]
+fn numbers_inside_json_must_fit_too() {
+    let small = format!("[0.{}1]", "0".repeat(16_383));
+    for json in ["[1e-20000]", "{\"a\":[2e-16384]}", "[0e-99999]", &small] {
+        assert_eq!(kind_of(&[json]), Kind::Text, "{:.40}", json);
+        assert_eq!(kind(true, &[Value::Json(json.into())]), Kind::Text, "{:.40}", json);
+    }
+    let fits = r#"{"a":[-1.5e-3,0,true,null],"1e-20000":"\" 1e-20000 \\"}"#;
+    assert_eq!(kind_of(&[fits]), Kind::Jsonb);
 }

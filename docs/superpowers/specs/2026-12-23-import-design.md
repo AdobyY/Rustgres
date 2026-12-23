@@ -52,7 +52,7 @@ silent loss. The server never holds more than one part.
   unquoted field it is ordinary.
 - Text between a closing quote and the next delimiter stops the import.
 - An empty line is a row when the file has one column, because that is how a
-  NULL is exported. Otherwise it is skipped, as are empty lines at the start.
+  NULL is exported. Otherwise it is skipped, as are empty lines before the names.
 - A row with more or fewer values than the first one is an invalid row.
 - Names are trimmed. A missing name becomes `column_3`, and a repeated name gets
   a number, so that each name is unique.
@@ -72,7 +72,8 @@ silent loss. The server never holds more than one part.
 ### Limits
 
 A row may have 1,600 columns, as in Postgres, and 16 MB. A forgotten quote
-therefore ends with a message and not with a full memory.
+therefore ends with a message and not with a full memory. The names in a JSON
+file may take 1 MB together, because they are remembered.
 
 ### Suggested types
 
