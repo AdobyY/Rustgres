@@ -78,8 +78,8 @@ therefore ends with a message and not with a full memory.
 
 From the rows of the preview: `boolean`, `bigint`, `numeric`, `date`,
 `timestamp`, `timestamptz`, `uuid`, `jsonb`, or else `text`. A type is suggested
-only when every value fits and none would change. A number with leading zeros
-is therefore text. A JSON string is never taken for a number or a boolean.
+only when every value fits and keeps its meaning. A number with leading zeros is
+therefore text. A JSON string is never taken for a number or a boolean.
 
 ## Writing to the table
 

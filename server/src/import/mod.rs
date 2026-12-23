@@ -97,19 +97,17 @@ impl Broken {
     }
 }
 
-/// What was read so far, in any format.
-#[derive(Default)]
-struct Table {
-    columns: Vec<String>,
-    /// Complete, but not yet returned.
-    rows: Vec<Row>,
-    count: u64,
+/// Where a parser of any format puts what it reads.
+struct Table<'a> {
+    columns: &'a mut Vec<String>,
+    count: &'a mut u64,
+    each: &'a mut dyn FnMut(Row),
 }
 
-impl Table {
+impl Table<'_> {
     fn add(&mut self, line: u64, values: Result<Vec<Value>, String>) {
-        self.count += 1;
-        self.rows.push(Row { number: self.count, line, values });
+        *self.count += 1;
+        (self.each)(Row { number: *self.count, line, values });
     }
 }
 
@@ -140,7 +138,8 @@ impl Parser {
 /// Reads one file. The bytes must be UTF-8.
 pub struct Reader {
     parser: Parser,
-    table: Table,
+    columns: Vec<String>,
+    count: u64,
     /// How much of the byte order mark was found.
     mark: usize,
     broken: Option<Broken>,
@@ -154,64 +153,64 @@ impl Reader {
             Format::Json => Parser::Json(json::List::new()),
             Format::Jsonl => Parser::Jsonl(json::Lines::new()),
         };
-        Ok(Reader { parser, table: Table::default(), mark: 0, broken: None })
+        Ok(Reader { parser, columns: Vec::new(), count: 0, mark: 0, broken: None })
     }
 
-    /// Takes the next part and returns the rows that it completes.
+    /// Takes the next part and calls `each` with every row that it completes.
     ///
-    /// Rows take more memory than their text, so a large part is best given in slices. Rows
-    /// before a mistake are returned first, and the mistake by the next call.
-    pub fn push(&mut self, part: &[u8]) -> Result<Vec<Row>, Broken> {
-        self.run(|reader| reader.read(part))
+    /// Rows can take far more memory than their text, so they are handed over one by one.
+    pub fn push(&mut self, part: &[u8], mut each: impl FnMut(Row)) -> Result<(), Broken> {
+        self.run(|reader| reader.read(part, &mut each))
     }
 
-    /// Ends the file. Returns the last row when no line break follows it.
-    pub fn finish(&mut self) -> Result<Vec<Row>, Broken> {
+    /// Ends the file. Its last row comes only now when no line break follows it.
+    pub fn finish(&mut self, mut each: impl FnMut(Row)) -> Result<(), Broken> {
         self.run(|reader| {
-            reader.end_mark()?;
-            reader.parser.finish(&mut reader.table)
+            reader.end_mark(&mut each)?;
+            let (parser, mut table) = reader.parts(&mut each);
+            parser.finish(&mut table)
         })
     }
 
     /// Unique names. Grows while a JSON file is read.
     pub fn columns(&self) -> &[String] {
-        &self.table.columns
+        &self.columns
     }
 
-    fn run(
-        &mut self,
-        work: impl FnOnce(&mut Reader) -> Result<(), Broken>,
-    ) -> Result<Vec<Row>, Broken> {
-        if let Some(broken) = &self.broken {
-            return Err(broken.clone());
+    fn run(&mut self, work: impl FnOnce(&mut Reader) -> Result<(), Broken>) -> Result<(), Broken> {
+        if self.broken.is_none() {
+            self.broken = work(self).err();
         }
-        self.broken = work(self).err();
-        let rows = mem::take(&mut self.table.rows);
-        match &self.broken {
-            Some(broken) if rows.is_empty() => Err(broken.clone()),
-            _ => Ok(rows),
-        }
+        self.broken.clone().map_or(Ok(()), Err)
     }
 
-    fn read(&mut self, mut part: &[u8]) -> Result<(), Broken> {
+    fn parts<'a>(&'a mut self, each: &'a mut dyn FnMut(Row)) -> (&'a mut Parser, Table<'a>) {
+        (&mut self.parser, Table { columns: &mut self.columns, count: &mut self.count, each })
+    }
+
+    fn read(&mut self, mut part: &[u8], each: &mut dyn FnMut(Row)) -> Result<(), Broken> {
         while let (Some(expected), Some((byte, rest))) =
             (BYTE_ORDER_MARK.get(self.mark), part.split_first())
         {
             if byte != expected {
-                self.end_mark()?;
+                self.end_mark(each)?;
                 break;
             }
             self.mark += 1;
             part = rest;
         }
-        self.parser.push(part, &mut self.table)
+        let (parser, mut table) = self.parts(each);
+        parser.push(part, &mut table)
     }
 
     /// Reads bytes that only began like a byte order mark as text.
-    fn end_mark(&mut self) -> Result<(), Broken> {
+    fn end_mark(&mut self, each: &mut dyn FnMut(Row)) -> Result<(), Broken> {
         let found = mem::replace(&mut self.mark, BYTE_ORDER_MARK.len());
         match BYTE_ORDER_MARK.split_at_checked(found) {
-            Some((text, [_, ..])) => self.parser.push(text, &mut self.table),
+            Some((text, [_, ..])) => {
+                let (parser, mut table) = self.parts(each);
+                parser.push(text, &mut table)
+            }
             _ => Ok(()),
         }
     }

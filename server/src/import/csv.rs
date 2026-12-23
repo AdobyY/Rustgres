@@ -274,10 +274,10 @@ impl Parser {
                     let message = "A column name holds a zero byte, which Postgres cannot store.";
                     return Err(Broken::new(self.row_line, message));
                 }
-                table.columns = unique(&names);
+                *table.columns = unique(&names);
                 return Ok(());
             }
-            table.columns = unique(&vec![""; self.width]);
+            *table.columns = unique(&vec![""; self.width]);
         }
         let mut values = Vec::with_capacity(self.fields.len());
         for (text, field) in self.texts().zip(&self.fields) {
@@ -287,7 +287,7 @@ impl Parser {
                 false => Value::Text(text.to_owned()),
             });
         }
-        table.add(self.row_line, self.problem(&table.columns).map_or(Ok(values), Err));
+        table.add(self.row_line, self.problem(table.columns).map_or(Ok(values), Err));
         Ok(())
     }
 

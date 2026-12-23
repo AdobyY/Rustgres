@@ -94,10 +94,6 @@ fn number(text: &str) -> Option<Kind> {
     {
         return None;
     }
-    // Postgres would drop the sign of a zero.
-    if text.starts_with('-') && !digits.contains(|c: char| ('1'..='9').contains(&c)) {
-        return None;
-    }
     if fraction.is_none() && exponent.is_none() && text.parse::<i64>().is_ok() {
         return Some(Kind::Bigint);
     }

@@ -1,7 +1,13 @@
-use rustgres::import::{
-    Broken, Csv, Format, MAX_COLUMNS, MAX_ROW, Reader, Row, Value,
-    csv::guess_delimiter,
-    detect::{Detector, Kind},
+use rustgres::{
+    import::{
+        Broken, Csv, Format, MAX_COLUMNS, MAX_ROW, Reader, Row, Value,
+        csv::guess_delimiter,
+        detect::{Detector, Kind},
+    },
+    pg::{
+        event::ColumnInfo,
+        export::{Encoder, Format as Export},
+    },
 };
 use serde_json::json;
 
@@ -23,25 +29,25 @@ fn read_parts<'a>(format: &Format, parts: impl IntoIterator<Item = &'a [u8]>) ->
     let mut rows = Vec::new();
     let mut broken = None;
     for part in parts {
-        match reader.push(part) {
-            Ok(more) => rows.extend(more),
-            Err(error) => {
-                broken = Some(error);
-                break;
-            }
+        broken = reader.push(part, |row| rows.push(row)).err();
+        if broken.is_some() {
+            break;
         }
     }
-    match reader.finish() {
-        Ok(more) if broken.is_none() => rows.extend(more),
-        Ok(_) => panic!("a broken file ended well"),
+    match reader.finish(|row| rows.push(row)) {
+        Ok(()) => assert_eq!(broken, None, "a broken file ended well"),
         Err(error) => {
             assert!(broken.is_none_or(|earlier| earlier == error));
-            assert_eq!(reader.push(b"1\n"), Err(error.clone()));
-            assert_eq!(reader.finish(), Err(error.clone()));
+            assert_eq!(reader.push(b"1\n", no_rows), Err(error.clone()));
+            assert_eq!(reader.finish(no_rows), Err(error.clone()));
             broken = Some(error);
         }
     }
     (reader.columns().to_vec(), rows, broken)
+}
+
+fn no_rows(row: Row) {
+    panic!("an unexpected row: {row:?}");
 }
 
 /// Reads a text without mistakes.
@@ -151,16 +157,19 @@ fn an_open_quote_names_its_line() {
 #[test]
 fn a_row_has_a_limit() {
     let mut reader = Reader::new(&csv()).unwrap();
-    assert_eq!(reader.push(b"a,b\n1,2\n3,\"").unwrap(), [row(1, 2, &[text("1"), text("2")])]);
+    let mut rows = Vec::new();
+    reader.push(b"a,b\n1,2\n3,\"", |row| rows.push(row)).unwrap();
+    assert_eq!(rows, [row(1, 2, &[text("1"), text("2")])]);
     let part = "x\n".repeat(32 * 1024);
     let parts = 2 * MAX_ROW / part.len();
-    let broken = (0..parts).map(|i| (i, reader.push(part.as_bytes()))).find(|(_, r)| r.is_err());
+    let broken =
+        (0..parts).map(|i| (i, reader.push(part.as_bytes(), no_rows))).find(|(_, r)| r.is_err());
     let (read, broken) = broken.unwrap();
     assert_eq!(read, MAX_ROW / part.len() - 1);
     let broken = broken.unwrap_err();
     assert_eq!(broken.line, 3);
     assert!(broken.message.contains("16 MB"), "{}", broken.message);
-    assert_eq!(reader.finish(), Err(broken));
+    assert_eq!(reader.finish(no_rows), Err(broken));
 }
 
 #[test]
@@ -511,13 +520,16 @@ fn json_rows_have_limits() {
     let part = "x".repeat(64 * 1024);
     for (format, start) in [(Format::Json, "[{},\n{\"a\":\""), (Format::Jsonl, "{}\n{\"a\":\"")] {
         let mut reader = Reader::new(&format).unwrap();
-        assert_eq!(reader.push(start.as_bytes()).unwrap(), [row(1, 1, &[])]);
+        let mut rows = Vec::new();
+        reader.push(start.as_bytes(), |row| rows.push(row)).unwrap();
+        assert_eq!(rows, [row(1, 1, &[])]);
         let parts = 2 * MAX_ROW / part.len();
-        let error = (0..parts).find_map(|i| Some((i, reader.push(part.as_bytes()).err()?)));
+        let error =
+            (0..parts).find_map(|i| Some((i, reader.push(part.as_bytes(), no_rows).err()?)));
         let (read, error) = error.unwrap();
         assert_eq!((read, error.line), (MAX_ROW / part.len() - 1, 2));
         assert!(error.message.contains("16 MB"), "{}", error.message);
-        assert_eq!(reader.finish(), Err(error));
+        assert_eq!(reader.finish(no_rows), Err(error));
     }
 
     // Four rows with 400 names each are allowed, and one more name is not.
@@ -608,6 +620,8 @@ fn types_from_text() {
         (&["2.50", "1"], Kind::Numeric),
         (&["9223372036854775808"], Kind::Numeric),
         (&["0.05", "-1.5E-3", "1e400"], Kind::Numeric),
+        (&["-0", "5"], Kind::Bigint),
+        (&["12.50", "-0.00"], Kind::Numeric),
         (&["2024-02-29"], Kind::Date),
         (&["2000-02-29", "NULL", "9999-12-31"], Kind::Date),
         (&["2024-02-29", "2024-01-01T10:00", "2024-01-01 10:00:59.123456"], Kind::Timestamp),
@@ -667,8 +681,6 @@ fn values_that_would_change_are_text() {
         &[" 1"],
         &["1 "],
         // Postgres has no negative zero.
-        &["-0"],
-        &["-0.00"],
         &["1."],
         &[".5"],
         &["1e"],
@@ -731,4 +743,47 @@ fn json_says_what_is_text() {
 #[test]
 fn types_have_the_names_of_postgres() {
     assert_eq!(json!([Kind::Timestamptz, Kind::Bigint]), json!(["timestamptz", "bigint"]));
+}
+
+#[test]
+fn an_export_is_read_back_unchanged() {
+    let columns: Vec<ColumnInfo> = [("id", "int8"), ("a, \"b\"", "text"), ("note", "text")]
+        .map(|(name, type_name)| ColumnInfo { name: name.into(), type_name: type_name.into() })
+        .into();
+    let rows = [
+        [Some("9223372036854775807"), Some(""), None],
+        [Some("-1"), Some(" spaces "), Some("two\r\nlines\rand\n")],
+        [None, Some("\"quoted\", \\ and ; \t é 🦀"), Some("NULL")],
+    ];
+    let export = |format, columns: &[ColumnInfo], rows: &[&[Option<&str>]]| {
+        let mut encoder = Encoder::new(format, columns);
+        let mut file = encoder.head();
+        rows.iter().for_each(|row| file.extend(encoder.row(row)));
+        file.extend(encoder.tail());
+        String::from_utf8(file).unwrap()
+    };
+    let slices: Vec<&[Option<&str>]> = rows.iter().map(|row| &row[..]).collect();
+    for (from, to) in [(Export::Csv, csv()), (Export::Json, Format::Json)] {
+        let (names, read) = read_all(&to, &export(from, &columns, &slices));
+        assert_eq!(names, ["id", "a, \"b\"", "note"]);
+        let read: Vec<Vec<Option<String>>> = read
+            .into_iter()
+            .map(|row| {
+                let plain = |value| match value {
+                    Value::Null => None,
+                    Value::Text(text) | Value::Number(text) => Some(text),
+                    other => panic!("{other:?}"),
+                };
+                row.values.unwrap().into_iter().map(plain).collect()
+            })
+            .collect();
+        let expected = rows.map(|row| row.map(|value| value.map(str::to_owned)).to_vec());
+        assert_eq!(read, expected);
+    }
+
+    // One column of NULLs is a file of empty lines.
+    let file = export(Export::Csv, &columns[..1], &[&[None], &[Some("1")], &[None]]);
+    let (_, read) = read_all(&csv(), &file);
+    let values: Vec<_> = read.into_iter().map(|row| row.values.unwrap()).collect();
+    assert_eq!(values, [[Value::Null], [text("1")], [Value::Null]]);
 }

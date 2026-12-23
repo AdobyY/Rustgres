@@ -4,7 +4,7 @@
 
 **Goal:** Read rows from the parts of a CSV, JSON or JSONL file, and suggest a type for each column.
 
-**Architecture:** A `Reader` takes bytes in parts of any size and returns the rows that are complete. It hides which format it reads: all give rows of values under one list of unique column names. A `Detector` for each column suggests its type. Nothing here knows about HTTP or Postgres connections.
+**Architecture:** A `Reader` takes bytes in parts of any size and hands over each row that is complete. It hides which format it reads: all give rows of values under one list of unique column names. A `Detector` for each column suggests its type. Nothing here knows about HTTP or Postgres connections.
 
 **Tech stack:** Rust 1.100, `serde`, `serde_json` with its `raw_value` feature.
 
@@ -91,10 +91,10 @@ pub struct Broken { pub line: u64, pub message: String }
 impl Reader {
     /// Fails when the options contradict each other.
     pub fn new(format: &Format) -> Result<Reader, String>;
-    /// Takes the next part and returns the rows that it completes.
-    pub fn push(&mut self, part: &[u8]) -> Result<Vec<Row>, Broken>;
-    /// Ends the file. Returns the last row when no line break follows it.
-    pub fn finish(&mut self) -> Result<Vec<Row>, Broken>;
+    /// Takes the next part and calls `each` with every row that it completes.
+    pub fn push(&mut self, part: &[u8], each: impl FnMut(Row)) -> Result<(), Broken>;
+    /// Ends the file. Its last row comes only now when no line break follows it.
+    pub fn finish(&mut self, each: impl FnMut(Row)) -> Result<(), Broken>;
     /// Unique names. Grows while a JSON file is read.
     pub fn columns(&self) -> &[String];
 }
@@ -117,9 +117,10 @@ impl Detector {
 }
 ```
 
-Rows that come before a mistake in the same part are not lost: that call returns
-them, and the next one returns the `Broken`. From then on, `push` and `finish`
-return the same `Broken` again. Whoever reads a file must therefore call `finish`.
+Rows are handed over one by one, because they can take far more memory than
+their text: an empty JSON object stands for a value in every column. Rows before
+a mistake arrive before the `Broken` is returned. From then on, `push` and
+`finish` return the same `Broken` again.
 
 ## Task 1: CSV
 
