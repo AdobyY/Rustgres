@@ -3,6 +3,8 @@
 //! The rows go into a temporary table of texts first. One statement then moves them, so that
 //! every row can be judged before any of them is written.
 
+mod check;
+
 use super::{
     catalog::{self, TableMeta},
     connect::{ConnConfig, Connected},
@@ -251,8 +253,12 @@ impl Import {
         }
         let mut open = stage.take()?;
         self.copy(&mut open, None).await?;
-        let Open { client, rows, .. } = *open;
-        rows.check_names()?;
+        let Open { client, mut rows, .. } = *open;
+        // A file in which every row is invalid may have no names either.
+        if rows.problems.rows == 0 {
+            rows.check_names()?;
+        }
+        self.check(&client, &mut rows).await?;
         if rows.problems.rows > 0 {
             return Err(ImportFail::Invalid(rows.problems));
         }
@@ -425,6 +431,8 @@ async fn describe(
             // A CSV file holds JSON and arrays as Postgres writes them.
             json: typed && shape.json,
             list: shape.delimiter.filter(|_| typed),
+            shortens: shape.shortens,
+            composite: shape.composite,
             place: None,
         })
     };
@@ -441,6 +449,11 @@ struct Shape {
     delimiter: Option<char>,
     /// Whether the type, or that of the elements, is JSON.
     json: bool,
+    /// Whether Postgres can shorten a text for this type without an error. It drops spaces at the
+    /// end for `varchar`, and anything for the other two.
+    shortens: bool,
+    /// Whether it has fields.
+    composite: bool,
 }
 
 /// Looks behind domains, for every column of a table.
@@ -457,17 +470,23 @@ async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgre
             WHERE t.typtype = 'd' OR (t.typcategory = 'A' AND t.typelem <> 0 AND NOT s.list)
         )
         SELECT a.attname::text, pg_catalog.has_column_privilege($1, a.attnum, 'INSERT'),
-               s.list, t.typdelim::text, t.oid
+               s.list, t.typdelim::text, t.oid, t.typtype = 'c'
         FROM step s
         JOIN pg_catalog.pg_attribute a ON a.attrelid = $1 AND a.attnum = s.attnum
         JOIN pg_catalog.pg_type t ON t.oid = s.type
         WHERE t.typtype <> 'd' AND (s.list OR t.typcategory <> 'A' OR t.typelem = 0)";
     let rows = client.query_typed(sql, &[(&table, Type::OID)]).await?;
-    let shape = |row: &tokio_postgres::Row| Shape {
-        column: row.get(0),
-        allowed: row.get(1),
-        delimiter: row.get::<_, &str>(3).chars().next().filter(|_| row.get(2)),
-        json: [Type::JSON.oid(), Type::JSONB.oid()].contains(&row.get(4)),
+    let shape = |row: &tokio_postgres::Row| {
+        let (list, oid): (bool, u32) = (row.get(2), row.get(4));
+        let is = |types: &[Type]| types.iter().any(|kind| kind.oid() == oid);
+        Shape {
+            column: row.get(0),
+            allowed: row.get(1),
+            delimiter: row.get::<_, &str>(3).chars().next().filter(|_| list),
+            json: is(&[Type::JSON, Type::JSONB]),
+            shortens: !list && is(&[Type::VARCHAR, Type::NAME, Type::CHAR]),
+            composite: !list && row.get::<_, bool>(5),
+        }
     };
     Ok(rows.iter().map(shape).collect())
 }
@@ -520,6 +539,10 @@ struct Target {
     json: bool,
     /// What stands between two elements, when a list becomes an array.
     list: Option<char>,
+    /// Whether Postgres can shorten a text for this type without an error.
+    shortens: bool,
+    /// Whether the type has fields.
+    composite: bool,
     /// Which column of the file it is, once that is known.
     place: Option<usize>,
 }

@@ -1,7 +1,10 @@
 mod common;
 
 use common::{TestDb, both};
-use rustgres::pg::import::{Import, ImportFail, Outcome, Progress, Request, Unexpected};
+use rustgres::pg::{
+    event::PgFail,
+    import::{Import, ImportFail, Outcome, Problem, Problems, Progress, Request, Unexpected},
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_postgres::Client;
@@ -143,6 +146,7 @@ async fn every_kind_of_type() {
             ("bits", "bit(3)", "101"),
             ("pause", "interval", "1 day 02:03:04"),
             ("spot", "spot", r#"(1,"a b")"#),
+            ("spots", "spot[]", r#"{"(1,\"a b\")",NULL}"#),
             ("shade", "other.\"Shade\"", "dark, blue"),
             ("letters", "varchar(3)[]", "{abc,NULL}"),
             ("code", "char(3)", "ab"),
@@ -458,6 +462,344 @@ async fn a_missing_file_column_is_an_error() {
         json.part(0, b"[{\"a\":1}]").await.unwrap();
         assert_eq!(refused(json.finish().await), message);
         assert_eq!(texts(&client, "select * from t").await, Vec::<String>::new());
+    })
+    .await;
+}
+
+/// What was wrong with the values of a file.
+#[track_caller]
+fn invalid(result: Result<Outcome, ImportFail>) -> Problems {
+    match result {
+        Err(ImportFail::Invalid(problems)) => problems,
+        other => panic!("not a list of problems: {other:?}"),
+    }
+}
+
+/// Each problem as row, line, column and message.
+fn listed(problems: &Problems) -> Vec<(u64, u64, &str, &str)> {
+    fn list(p: &Problem) -> (u64, u64, &str, &str) {
+        (p.row, p.line, p.column.as_deref().unwrap_or("-"), p.message.as_str())
+    }
+    problems.first.iter().map(list).collect()
+}
+
+/// A domain that raises an error for the value 13, instead of only refusing it.
+const RAISING: &str = "
+    create function not_13(n int) returns bool language plpgsql
+        as $$ begin if n = 13 then raise 'unlucky'; end if; return true; end $$;
+    create domain lucky as int check (not_13(value));";
+
+/// The type of a column `n`, and a last line that makes Postgres 19 give up the quick way.
+const SLOW_WAY: [(&str, &str); 2] = [("int", ""), ("lucky", ",13\n")];
+
+#[tokio::test]
+async fn invalid_values_are_listed_and_nothing_is_written() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create table t(\"N\" int, day date, grid int[], doc jsonb, note text);
+                 insert into t values (1)",
+            )
+            .await
+            .unwrap();
+        let wanted = request(
+            "csv",
+            "t",
+            &[("day", "day"), ("n", "N"), ("grid", "grid"), ("doc", "doc"), ("note", "note")],
+        );
+        let file = "n,day,grid,doc,note\n\
+                    1,2026-01-01,{1},{},\"two\nlines\"\n\
+                    x,2026-02-30,{1},{},\n\
+                    ,,,,\n\
+                    2,2026-01-01,{y},{a},\n\
+                    99999999999,2026-01-01,,,z\n";
+        let import = begin(&db, wanted).await.unwrap();
+        let (start, end) = file.split_at(60);
+        import.part(0, start.as_bytes()).await.unwrap();
+        assert_eq!(import.part(1, end.as_bytes()).await.unwrap().rows, 5);
+        let problems = invalid(import.finish().await);
+        assert_eq!(problems.rows, 3);
+        let expected = [
+            (2, 4, "n", "invalid input syntax for type integer: \"x\""),
+            (2, 4, "day", "date/time field value out of range: \"2026-02-30\""),
+            (4, 6, "grid", "invalid input syntax for type integer: \"y\""),
+            (4, 6, "doc", "invalid input syntax for type json"),
+            (5, 7, "n", "value \"99999999999\" is out of range for type integer"),
+        ];
+        assert_eq!(listed(&problems), expected);
+        assert!(matches!(import.finish().await, Err(ImportFail::Ended)));
+        assert!(matches!(import.part(2, b"").await, Err(ImportFail::Ended)));
+        assert_eq!(texts(&client, "select \"N\" from t").await, ["(1)"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn long_texts_are_not_cut() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(RAISING).await.unwrap();
+        let too_long = "value too long for type character varying(3)";
+        let long_name = "n".repeat(64);
+        let cases = [
+            ("varchar(3)", "abc", "abcd", too_long),
+            ("char(3)", "abc", "abcd", "value too long for type character(3)"),
+            ("short", "abc", "abcd", too_long),
+            ("bit(3)", "101", "1011", "bit string length 4 does not match type bit(3)"),
+            ("varbit(3)", "101", "1011", "bit string too long for type bit varying(3)"),
+            ("varchar(3)[]", "{abc}", "{abc,abcd}", too_long),
+            // Postgres itself would shorten these without an error.
+            ("varchar(3)", "ab ", "abc ", too_long),
+            ("short", "ab ", "abc ", "value too long for type public.short"),
+            ("name", &long_name[1..], &long_name, "value too long for type name"),
+            ("\"char\"", "a", "ab", "value too long for type \"char\""),
+        ];
+        client.batch_execute("create domain short as varchar(3)").await.unwrap();
+        for (kind, fits, long, message) in cases {
+            // The value 13 makes Postgres 19 check the slow way too.
+            for (extra, last) in SLOW_WAY {
+                let create = format!("drop table if exists t; create table t(v {kind}, n {extra})");
+                client.batch_execute(&create).await.unwrap();
+                let columns = ["v", "n"];
+                let file = format!("v,n\n\"{fits}\",1\n\"{long}\",2\n,3\n\"{fits}\",\n{last}");
+                let problems = invalid(import(&db, same("csv", "t", &columns), &file).await);
+                let mut expected = vec![(2, 3, "v", message)];
+                expected.extend((!last.is_empty()).then_some((5, 6, "n", "unlucky")));
+                assert_eq!(listed(&problems), expected, "{kind} {long}");
+                let file = format!("v,n\n\"{fits}\",1\n");
+                import(&db, same("csv", "t", &columns), &file).await.unwrap();
+                let found = client.query("select v::text from t", &[]).await.unwrap();
+                assert_eq!(found[0].get::<_, &str>(0), fits, "{kind}");
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rows_of_the_wrong_length_are_listed_too() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int, b int[])").await.unwrap();
+        let wanted = same("csv", "t", &["a", "b"]);
+        let file = "a,b\n1\nx,\n1,{}\n1,{},3\n2,y\n";
+        let problems = invalid(import(&db, wanted, file).await);
+        assert_eq!(problems.rows, 4);
+        let expected = [
+            (1, 2, "-", "The row has 1 value instead of 2."),
+            (2, 3, "a", "invalid input syntax for type integer: \"x\""),
+            (4, 5, "-", "The row has 3 values instead of 2."),
+            (5, 6, "b", "malformed array literal: \"y\""),
+        ];
+        assert_eq!(listed(&problems), expected);
+
+        // A mistake that is found before Postgres sees the value names its column.
+        let file = "{\"a\":\"x\"}\n{\"b\":[\"\\u0000\"]}\n[]\n{\"b\":[[1],[2,3]]}\n";
+        let problems = invalid(import(&db, same("jsonl", "t", &["a", "b"]), file).await);
+        let columns: Vec<_> = problems.first.iter().map(|p| (p.row, p.column.as_deref())).collect();
+        assert_eq!(columns, [(1, Some("a")), (2, Some("b")), (3, None), (4, Some("b"))]);
+        let message = "The value of \"b\" holds a zero character, which Postgres cannot store.";
+        assert_eq!(problems.first[1].message, message);
+
+        // Not one line of this file has names.
+        let problems = invalid(import(&db, same("jsonl", "t", &["a"]), "1\n").await);
+        assert_eq!(problems.rows, 1);
+        assert_eq!(texts(&client, "select * from t").await, Vec::<String>::new());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_long_list_ends_after_a_thousand() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(RAISING).await.unwrap();
+        client.batch_execute("create table t(a int, b int, c lucky)").await.unwrap();
+        // Of each three rows, the first is too short and the second has two mistakes.
+        let line = |n: usize| ["1\n", "x,y,1\n", "1,1,1\n"][n % 3];
+        // The last one makes Postgres 19 check the slow way when `c` is chosen.
+        let file = format!("a,b,c\n{}1,1,13\n", (0..2250).map(line).collect::<String>());
+        for c in [None, Some("c")] {
+            let columns: Vec<&str> = ["a", "b"].into_iter().chain(c).collect();
+            let problems = invalid(import(&db, same("csv", "t", &columns), &file).await);
+            let rows = 1500 + u64::from(c.is_some());
+            assert_eq!((problems.rows, problems.first.len()), (rows, 1000));
+            let expected = (0..2250).flat_map(|n| {
+                let columns: &[&str] = [&["-"][..], &["a", "b"], &[]][n as usize % 3];
+                columns.iter().map(move |column| (n + 1, n + 2, *column))
+            });
+            let found =
+                listed(&problems).into_iter().map(|(row, line, column, _)| (row, line, column));
+            assert!(found.eq(expected.take(1000)));
+        }
+
+        // Postgres repeats the whole value in this message.
+        let long = "é".repeat(100_000);
+        let problems =
+            invalid(import(&db, same("csv", "t", &["a"]), &format!("a\n{long}\n")).await);
+        let message = &problems.first[0].message;
+        assert!(message.starts_with("invalid input syntax for type integer: \"éé"), "{message}");
+        assert!(message.ends_with("é…") && message.len() < 510, "{}", message.len());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn types_that_raise_errors_are_checked_the_slow_way() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(RAISING).await.unwrap();
+        client
+            .batch_execute(
+                "create domain wanted as text not null check (value <> '');
+                 create table t(n lucky, w wanted, at timestamptz(0), \"it's \"\"x\"\"\" int4range)",
+            )
+            .await
+            .unwrap();
+        if db.version >= 16 {
+            let sql = "select pg_input_is_valid('13', 'lucky')";
+            assert!(client.query(sql, &[]).await.is_err(), "the quick way works");
+        }
+        let names = ["n", "w", "at", "it's \"x\""];
+        let file = |rows: &str| format!("n,w,at,\"it's \"\"x\"\"\"\n{rows}");
+        let rows = "1,a,2026-01-01 00:00:00+00,\"[1,2)\"\n\
+                    13,b,,\"[2,1)\"\n\
+                    x,\"\",,\n";
+        let problems = invalid(import(&db, same("csv", "t", &names), &file(rows)).await);
+        let expected = [
+            (2, 3, "n", "unlucky"),
+            (
+                2,
+                3,
+                names[3],
+                "range lower bound must be less than or equal to range upper bound",
+            ),
+            (3, 4, "n", "invalid input syntax for type integer: \"x\""),
+            (3, 4, "w", "value for domain wanted violates check constraint \"wanted_check\""),
+        ];
+        assert_eq!(listed(&problems), expected);
+        let good = file("1,a,2026-01-01 00:00:00+00,\"[1,2)\"\n");
+        assert_eq!(import(&db, same("csv", "t", &names), &good).await.unwrap(), outcome(1));
+        assert_eq!(texts(&client, "select n, w from t").await, ["(1,a)"]);
+    })
+    .await;
+}
+
+/// A variable of a composite type cannot be given a text, so these are checked in another way.
+#[tokio::test]
+async fn composites_are_checked() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(RAISING).await.unwrap();
+        client
+            .batch_execute(
+                "create type spot as (x int, label varchar(3));
+                 create domain near as spot check ((value).x < 10);
+                 create domain nearer as near check ((value).x < 5)",
+            )
+            .await
+            .unwrap();
+        let wrong = |domain: &str, check: &str| {
+            format!("value for domain {domain} violates check constraint \"{check}\"")
+        };
+        let too_long = "value too long for type character varying(3)".to_owned();
+        let integer = "invalid input syntax for type integer: \"x\"".to_owned();
+        let malformed = "malformed record literal: \"1\"".to_owned();
+        let common = [("(1,abcd)", too_long), ("(x,abc)", integer), ("1", malformed)];
+        let cases = [
+            ("spot", vec![]),
+            ("near", vec![("(10,abc)", wrong("near", "near_check"))]),
+            (
+                "nearer",
+                vec![
+                    ("(10,abc)", wrong("nearer", "near_check")),
+                    ("(5,abc)", wrong("nearer", "nearer_check")),
+                ],
+            ),
+        ];
+        for (kind, more) in cases {
+            // The value 13 makes Postgres 19 check the slow way too.
+            for (extra, last) in SLOW_WAY {
+                let create = format!("drop table if exists t; create table t(v {kind}, n {extra})");
+                client.batch_execute(&create).await.unwrap();
+                let bad: Vec<_> = common.iter().chain(&more).collect();
+                let lines = bad.iter().map(|(value, _)| format!("\"{value}\",1\n"));
+                // The first row is valid.
+                let file = format!("v,n\n\"(,)\",1\n{}{last}", lines.collect::<String>());
+                let problems = invalid(import(&db, same("csv", "t", &["v", "n"]), &file).await);
+                let mut expected: Vec<_> = (2..)
+                    .zip(&bad)
+                    .map(|(row, (_, message))| (row, row + 1, "v", message.as_str()))
+                    .collect();
+                let row = bad.len() as u64 + 2;
+                expected.extend((!last.is_empty()).then_some((row, row + 1, "n", "unlucky")));
+                assert_eq!(listed(&problems), expected, "{kind} {extra}");
+                assert_eq!(problems.rows, expected.len() as u64);
+
+                let file = "v,n\n\"(,)\",1\n\"(1,)\",1\n\"(,abc)\",1\n,1\n";
+                let done = import(&db, same("csv", "t", &["v", "n"]), file).await.unwrap();
+                assert_eq!(done, outcome(4), "{kind} {extra}");
+                let found = texts(&client, "select v::text from t").await;
+                assert_eq!(found, ["(\"(,)\")", "(\"(1,)\")", "(\"(,abc)\")", "()"]);
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_constraint_undoes_everything() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create table parent(id int primary key); insert into parent values (1);
+                 create table u(id int unique); insert into u values (3);
+                 create table f(id int references parent);
+                 create table n(id int not null);
+                 create table d(id int references parent deferrable initially deferred)",
+            )
+            .await
+            .unwrap();
+        let fail = async |table: &str| -> PgFail {
+            let file = "id\n1\n2\n3\n\n";
+            match import(&db, same("csv", table, &["id"]), file).await {
+                Err(ImportFail::Pg(fail)) => fail,
+                other => panic!("no error of Postgres: {other:?}"),
+            }
+        };
+        let expected = [
+            (
+                "u",
+                "duplicate key value violates unique constraint \"u_id_key\"",
+                "Key (id)=(3) already exists.",
+                "(3)",
+            ),
+            (
+                "f",
+                "insert or update on table \"f\" violates foreign key constraint \"f_id_fkey\"",
+                "Key (id)=(2) is not present in table \"parent\".",
+                "",
+            ),
+            (
+                "n",
+                "null value in column \"id\" of relation \"n\" violates not-null constraint",
+                "Failing row contains (null).",
+                "",
+            ),
+            (
+                "d",
+                "insert or update on table \"d\" violates foreign key constraint \"d_id_fkey\"",
+                "Key (id)=(2) is not present in table \"parent\".",
+                "",
+            ),
+        ];
+        for (table, message, detail, rows) in expected {
+            let fail = fail(table).await;
+            assert_eq!((fail.message.as_str(), fail.detail.as_deref()), (message, Some(detail)));
+            assert_eq!(texts(&client, &format!("select * from {table}")).await.concat(), rows);
+        }
     })
     .await;
 }
