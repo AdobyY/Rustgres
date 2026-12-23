@@ -26,7 +26,9 @@ loads from another site.
 
 New screens use the colours, type and spacing in
 [docs/brand/DESIGN.md](docs/brand/DESIGN.md), work in both themes, and can be
-used with the keyboard alone.
+used with the keyboard alone. [docs/ROADMAP.md](docs/ROADMAP.md) lists what is
+planned, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how the parts
+fit together.
 
 CI enforces limits on image size, startup, page size and memory. A change that
 needs a higher limit has to be worth it, so explain why.
@@ -41,8 +43,11 @@ needs a higher limit has to be worth it, so explain why.
    ```sh
    docker compose -f compose.test.yaml run --rm cargo fmt --check
    docker compose -f compose.test.yaml run --rm cargo clippy --all-targets -- -D warnings
+   cd web && npm run check && npm test && npm run build && cd ..
    docker compose -f compose.test.yaml run --rm cargo test
-   cd web && npm run check && npm test && npm run e2e
+   docker compose -f compose.test.yaml run --rm cargo build
+   docker compose -f compose.test.yaml up -d --force-recreate app
+   cd web && npm run e2e
    ```
 
 5. Open a pull request that does one thing, and say how you tested it.

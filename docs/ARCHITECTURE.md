@@ -1,0 +1,95 @@
+# Architecture
+
+How the parts of Rustgres fit together today. The reasons behind them are in
+[superpowers/specs](superpowers/specs), and what comes next is in the
+[roadmap](ROADMAP.md).
+
+```text
+Browser: Svelte + CodeMirror            web/src
+   │ HTTP: JSON, and rows as NDJSON
+Rust binary: Axum                       server/src
+   ├─ http/      routes, login, headers, the embedded interface
+   ├─ sql/       splits, classifies and masks SQL
+   ├─ pg/        everything that talks to Postgres
+   └─ store/     SQLite in the data folder
+   │ tokio-postgres, rustls
+Postgres servers
+```
+
+## Server
+
+Handlers in `http/` check the request and pass it on. They hold no SQL.
+
+**Connections to Postgres.** `ConnConfig::connect` in `pg/connect.rs` is the only
+place that opens one.
+
+- Each tab has its own, a `Session` in `pg/session.rs`. `pg/registry.rs` finds it
+  by tab, and closes it 10 minutes after the browser's last sign of life, unless
+  a statement is still running.
+- Each saved connection has one more for the schema tree, completion and
+  details, in `pg/catalog.rs`. It has short timeouts and an empty `search_path`,
+  and does not see a tab's uncommitted changes.
+
+**Running a query.** `Session::run` splits the script and runs one statement at
+a time. A plain query becomes a scrollable server cursor inside a transaction,
+so only the rows on screen are worked out. Everything else runs directly. A
+query that may change data runs in full. Rows travel as NDJSON, defined in
+`pg/event.rs`, and long values are shortened until someone opens them.
+
+**Transactions.** `Session` tracks whether one is open, failed or absent. Work
+that starts a transaction of its own must always end it, also when the browser
+is gone.
+
+**Editing.** The browser sends changes, `pg/edit.rs` writes the SQL, the user
+reviews it, and the same SQL comes back. If it differs, nothing runs. All of it
+is one transaction, and each statement must affect exactly one row.
+
+**Refining and exporting.** `pg/refine.rs` wraps a query to sort and filter it.
+`pg/export.rs` encodes rows one at a time, straight from the open cursor.
+
+**Stored data.** One SQLite connection behind a lock. Handlers reach it through
+`AppState::with_store`, which moves the work to a thread that may block.
+`store/upgrade.rs` brings older files up to date in one transaction.
+`store/crypto.rs` encrypts database passwords.
+
+**Errors.** Every failure is `{"error": {"code", "message", "pg"}}`. `pg` holds
+what Postgres said, as received.
+
+## Browser
+
+- `lib/*.svelte.ts` hold the state: `tabs` (tabs, results, runs), `table` (staged
+  edits), `catalog`, `history`, `saved`, `layout`, `preferences` and `app`.
+- `lib/api.ts` is the only place that calls the server.
+- `lib/commands.ts` lists every command once. The palette, shortcuts and buttons
+  use that list.
+- `lib/grid/` holds the grid's arithmetic and its cache of pages, without any
+  markup. `Grid.svelte` draws only the visible cells.
+
+**A new kind of tab** needs an entry in the `View` type and `openView` in
+`lib/tabs.svelte.ts`, a lazy import in `VIEWS` in `Workspace.svelte`, an icon in
+`TabBar.svelte`, and a command. It is then downloaded only when it is opened.
+
+**A new setting** has to be added to the list of names in `http/tabs.rs`.
+
+## Rules that are easy to break
+
+- Quote names with `edit::quote` and values with `ddl::literal`, or send values
+  as parameters. Never build SQL from raw input.
+- A saved password goes only to the host and port it was saved for.
+- Work that must finish cannot live only in a request handler, because the
+  handler is dropped when the browser disconnects.
+- Screens that most people do not open every day are loaded on demand.
+  `scripts/budgets.mjs` fails when the first load, image or memory grows past
+  its limit.
+
+## Tests
+
+| Where | What | Needs |
+|---|---|---|
+| `server/src`, unit tests | SQL scanning, encoding | Nothing |
+| `server/tests` | The server against real databases, on Postgres 15 and 19 | `pg15`, `pg19`, and a built `web/dist` |
+| `web/src/**/*.test.ts` | Arithmetic and parsing | Nothing |
+| `web/e2e` | The interface in Chromium, with accessibility checks | `pg19`, `app` |
+| `scripts/budgets.mjs` | Size, startup and memory of the image | Docker |
+
+How to run them is in the [README](../README.md#development).
