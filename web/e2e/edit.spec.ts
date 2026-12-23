@@ -57,6 +57,20 @@ test("rows are edited, added and deleted after a review", async ({ workspace: pa
   ]);
 });
 
+test("copying takes the staged values, NULL included", async ({ workspace: page, backend, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const copied = () => page.evaluate(async () => (await navigator.clipboard.readText()).replaceAll("\r\n", "\n"));
+  await open(page, backend);
+  await change(page, "name 2", "new");
+  await cell(page, "mail 2").click();
+  await page.keyboard.press("Control+Backspace");
+  await cell(page, "new").click();
+  await page.keyboard.press("Shift+ArrowRight");
+  await page.keyboard.press("Shift+ArrowDown");
+  await page.keyboard.press("Control+c");
+  await expect.poll(copied).toBe("new\t\nname 3\tmail 3");
+});
+
 test("changes are undone one by one", async ({ workspace: page, backend }) => {
   await open(page, backend);
   await change(page, "name 2", "x");

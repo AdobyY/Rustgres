@@ -47,7 +47,14 @@ export class PageCache {
 
   /** Loads the pages that hold these rows and waits for them. */
   async fetch(first: number, last: number) {
+    const missing: number[] = [];
     for (let page = Math.floor(first / PAGE); page <= Math.floor(last / PAGE); page++) {
+      const rows = this.pages.get(page);
+      // Those that are there count as used, or the ones that arrive would push them out.
+      if (rows) this.put(page, rows);
+      else missing.push(page);
+    }
+    for (const page of missing) {
       if (!this.pages.has(page)) await (this.loading.get(page) ?? this.start(page));
     }
   }

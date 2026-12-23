@@ -301,17 +301,25 @@
       app.notice = "Change up to 10,000 rows at a time, or use SQL.";
       return;
     }
+    if (await loadRows(top, bottom, "Nothing was changed")) return { top, bottom, left, right };
+  }
+
+  /** Loads some rows. When one of them cannot be had, says what that means and returns false. */
+  async function loadRows(top: number, bottom: number, otherwise: string): Promise<boolean> {
     const before = lead;
     if (result.canPage && bottom >= before) await result.pages.fetch(Math.max(0, top - before), bottom - before);
     // Meanwhile the rows may have moved, or been loaded again.
-    if (lead !== before || tab.shown !== result) return;
+    if (lead !== before || tab.shown !== result) {
+      app.notice = `${otherwise}, because the rows changed meanwhile.`;
+      return false;
+    }
     for (let row = Math.max(top, lead); row <= bottom; row++) {
       if (!result.row(row - lead)) {
-        app.notice = "Nothing was changed, because some of the selected rows could not be loaded.";
-        return;
+        app.notice = `${otherwise}, because some of the selected rows could not be loaded.`;
+        return false;
       }
     }
-    return { top, bottom, left, right };
+    return true;
   }
 
   async function setNull() {
@@ -384,20 +392,24 @@
     if (!total) return;
     const { top, bottom } = selection;
     const [left, right] = whole ? [0, result.columns.length - 1] : [selection.left, selection.right];
+    if (bottom - top >= 10_000) {
+      app.notice = "Copy up to 10,000 rows at a time, or export the result.";
+      return;
+    }
+    if (!(await loadRows(top, bottom, "Nothing was copied"))) return;
     if (top === bottom && left === right && !headers) {
       const { value, incomplete } = await fullValue(top, left);
       if (incomplete) app.notice = "Only the start of this value was available to copy.";
       return copyText(value ?? "");
     }
-    if (bottom - top >= 10_000) {
-      app.notice = "Copy up to 10,000 rows at a time, or export the result.";
-      return;
-    }
+    // A cell that is staged as NULL has a value: it is not one without a change.
+    const current = (row: number, column: number): Cell => {
+      const staged = table?.value(result, row, column);
+      return staged === undefined ? (stored(row, column) ?? null) : staged;
+    };
     const rows: Cell[][] = [];
-    if (result.canPage && bottom >= lead) await result.pages.fetch(Math.max(0, top - lead), bottom - lead);
     for (let row = top; row <= bottom; row++) {
-      const columns = range(left, right + 1);
-      rows.push(columns.map((column) => table?.value(result, row, column) ?? stored(row, column) ?? null));
+      rows.push(range(left, right + 1).map((column) => current(row, column)));
     }
     if (rows.flat().some((cell) => cell !== null && typeof cell === "object")) {
       app.notice = "Long values were copied only in part. Copy them one at a time, or export the result.";

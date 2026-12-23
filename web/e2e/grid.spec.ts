@@ -100,6 +100,23 @@ test("cells and ranges are copied", async ({ workspace: page, context }) => {
   await expect.poll(copied).toBe('1\tv1\n2\t"tab\there"\n3\t');
 });
 
+test("copying a cell waits for its row", async ({ workspace: page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await run(page, MILLION);
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  await page.route(/\/rows\?/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await cell(page, "1").click();
+  await page.keyboard.press("Control+End");
+  await expect(page.locator("[role=row][aria-rowindex='1000001']")).toBeInViewport();
+  await page.keyboard.press("Control+c");
+  release();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("row 1000000");
+});
+
 test("a long value opens in full", async ({ workspace: page }) => {
   await run(page, "select g, repeat('é', 6000) as long from generate_series(1, 200) g");
   await cell(page, "1").click();
