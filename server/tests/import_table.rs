@@ -1,12 +1,16 @@
 mod common;
 
-use common::{TestDb, both};
+use common::{
+    TestDb,
+    app::{running, until},
+    both,
+};
 use rustgres::pg::{
     event::PgFail,
     import::{Import, ImportFail, Outcome, Problem, Problems, Progress, Request, Unexpected},
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_postgres::Client;
 
 /// A request for a table in `public`. Each pair names a column of the file and one of the table.
@@ -46,6 +50,10 @@ fn refused<T>(result: Result<T, ImportFail>) -> String {
         Ok(_) => panic!("it was not refused"),
     }
 }
+
+/// A condition: Rustgres has no connection to this database.
+const NO_CONNECTION: &str = "NOT EXISTS (SELECT FROM pg_stat_activity
+    WHERE datname = current_database() AND application_name = 'Rustgres')";
 
 /// Everything that a query returns, as Postgres writes it.
 async fn texts(client: &Client, sql: &str) -> Vec<String> {
@@ -377,15 +385,7 @@ async fn what_cannot_be_a_target_is_refused() {
         read_only.config.read_only = true;
         let message = refused(begin(&read_only, same("csv", "t", &["a"])).await);
         assert_eq!(message, "This connection is read-only.");
-        let connections = "select count(*) from pg_stat_activity
-                           where datname = current_database() and application_name = 'Rustgres'";
-        for _ in 0..100 {
-            if texts(&client, connections).await == ["(0)"] {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("a refused import left a connection open");
+        until(&client, NO_CONNECTION).await;
     })
     .await;
 }
@@ -800,6 +800,128 @@ async fn a_constraint_undoes_everything() {
             assert_eq!((fail.message.as_str(), fail.detail.as_deref()), (message, Some(detail)));
             assert_eq!(texts(&client, &format!("select * from {table}")).await.concat(), rows);
         }
+    })
+    .await;
+}
+
+/// A request can be dropped at any moment. Then the reader and the temporary table may not agree
+/// any more, so nothing of it may ever be saved.
+#[tokio::test]
+async fn work_that_is_dropped_halfway_ends_the_import() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create table t(a text);
+                 create function slow() returns trigger language plpgsql
+                     as $$ begin perform pg_sleep(1); return new; end $$;
+                 create trigger slow before insert on t for each row execute function slow()",
+            )
+            .await
+            .unwrap();
+        let file = format!("a\n{}", format!("{}\n", "x".repeat(99)).repeat(80_000));
+        let part = begin(&db, same("csv", "t", &["a"])).await.unwrap();
+        let soon = Duration::from_millis(1);
+        let dropped = tokio::time::timeout(soon, part.part(0, file.as_bytes())).await;
+        assert!(dropped.is_err(), "the part was too quick");
+        assert!(matches!(part.part(0, b"a\n").await, Err(ImportFail::Ended)));
+
+        let finish = begin(&db, same("csv", "t", &["a"])).await.unwrap();
+        finish.part(0, b"a\n1\n2\n").await.unwrap();
+        let writing = running("INSERT INTO");
+        tokio::select! {
+            _ = finish.finish() => panic!("it was too quick"),
+            () = until(&client, &writing) => {}
+        }
+        assert!(matches!(finish.finish().await, Err(ImportFail::Ended)));
+        assert!(part.cancel().await && finish.cancel().await);
+        until(&client, NO_CONNECTION).await;
+        assert_eq!(texts(&client, "select count(*) from t").await, ["(0)"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancel_says_what_happened_at_any_moment() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create table parent(id int primary key); insert into parent values (1);
+                 create table t(a int references parent deferrable initially deferred)",
+            )
+            .await
+            .unwrap();
+        let file = format!("a\n{}", "1\n".repeat(2000));
+        let (mut undone, mut saved) = (0, 0);
+        // The delays reach from the start of an undisturbed import to well after its end.
+        let mut usual = Duration::ZERO;
+        for round in 0..=30 {
+            let import = begin(&db, same("csv", "t", &["a"])).await.unwrap();
+            import.part(0, file.as_bytes()).await.unwrap();
+            if round == 0 {
+                let started = Instant::now();
+                import.finish().await.unwrap();
+                usual = started.elapsed();
+                client.batch_execute("truncate t").await.unwrap();
+                continue;
+            }
+            let (finished, cancelled) = tokio::join!(import.finish(), async {
+                tokio::time::sleep(usual * 3 * (round - 1) / 30).await;
+                import.cancel().await
+            });
+            assert_eq!(finished.is_err(), cancelled, "round {round}: {finished:?}");
+            let rows = client.query_one("select count(*) from t", &[]).await.unwrap();
+            assert_eq!(rows.get::<_, i64>(0), if cancelled { 0 } else { 2000 }, "round {round}");
+            client.batch_execute("truncate t").await.unwrap();
+            *if cancelled { &mut undone } else { &mut saved } += 1;
+        }
+        assert!(undone > 0 && saved > 0, "{undone} undone, {saved} saved");
+    })
+    .await;
+}
+
+/// The answer to `COMMIT` can get lost, and then nobody may claim to know how it ended.
+#[tokio::test]
+async fn a_connection_lost_while_saving_is_not_called_undone() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create table t(a int);
+                 create function slow() returns trigger language plpgsql
+                     as $$ begin perform pg_sleep(60); return new; end $$;
+                 create constraint trigger slow after insert on t deferrable initially deferred
+                     for each row execute function slow()",
+            )
+            .await
+            .unwrap();
+        let import = begin(&db, same("csv", "t", &["a"])).await.unwrap();
+        import.part(0, b"a\n1\n").await.unwrap();
+        let (finished, ()) = tokio::join!(import.finish(), async {
+            until(&client, &running("COMMIT")).await;
+            let end = "select pg_terminate_backend(pid) from pg_stat_activity
+                       where datname = current_database() and application_name = 'Rustgres'";
+            client.batch_execute(end).await.unwrap();
+        });
+        let Err(ImportFail::Pg(fail)) = finished else { panic!("{finished:?}") };
+        let start = "The connection was lost while Postgres was saving the rows, so they may be \
+                     in the table or not.";
+        assert!(fail.message.starts_with(start), "{}", fail.message);
+        assert!(!import.cancel().await);
+        assert!(matches!(import.finish().await, Err(ImportFail::Ended)));
+
+        // Before that moment it is certain that nothing was written.
+        let import = begin(&db, same("csv", "t", &["a"])).await.unwrap();
+        client
+            .batch_execute(
+                "select pg_terminate_backend(pid) from pg_stat_activity
+                 where datname = current_database() and application_name = 'Rustgres'",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(import.part(0, b"a\n1\n").await, Err(ImportFail::Pg(_))));
+        assert!(import.cancel().await);
     })
     .await;
 }

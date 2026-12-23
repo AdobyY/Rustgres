@@ -279,9 +279,9 @@ pub async fn explain(
     Ok(Json(json!({ "plan": plan })))
 }
 
-/// Finishes work on a session even when the browser disconnects, which drops the request's own
+/// Finishes work on a connection even when the browser disconnects, which drops the request's own
 /// future. Work that stops halfway can leave a transaction open that the session does not know of.
-async fn to_the_end<T: Send + 'static>(
+pub(super) async fn to_the_end<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> Result<T> {
     tokio::spawn(work).await.map_err(|e| ApiError::internal(e.to_string()))

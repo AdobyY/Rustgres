@@ -24,7 +24,7 @@ use std::{
         Arc, Mutex as SyncMutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 use tokio_postgres::{CancelToken, Client, Statement, error::SqlState, types::Type};
@@ -156,6 +156,7 @@ pub struct Import {
     tls: MakeRustlsConnect,
     lost: Arc<SyncMutex<Option<PgFail>>>,
     cancelled: AtomicBool,
+    last_used: SyncMutex<Instant>,
     stage: Mutex<Stage>,
 }
 
@@ -217,6 +218,7 @@ impl Import {
             tls,
             lost,
             cancelled: AtomicBool::new(false),
+            last_used: SyncMutex::new(Instant::now()),
             stage: Mutex::new(Stage::Open(Box::new(Open { client, copy, reader, rows, next: 0 }))),
         })
     }
@@ -242,6 +244,7 @@ impl Import {
         open.next += 1;
         let progress = Progress { rows: open.rows.read };
         *stage = Stage::Open(open);
+        self.touch();
         Ok(progress)
     }
 
@@ -270,6 +273,7 @@ impl Import {
         match client.batch_execute("COMMIT").await {
             Ok(()) => {
                 *stage = Stage::Committed(outcome.clone());
+                self.touch();
                 Ok(outcome)
             }
             Err(e) => {
@@ -310,6 +314,20 @@ impl Import {
         // Without its connection the transaction is rolled back.
         drop(stage.take());
         matches!(*stage, Stage::Undone)
+    }
+
+    /// Counts the idle time from now. Work does this at its end, before others can see that it has
+    /// ended.
+    pub(super) fn touch(&self) {
+        *self.last_used.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    /// How long nobody has used the import. Zero while something runs.
+    pub(super) fn idle(&self) -> Duration {
+        match self.stage.try_lock() {
+            Ok(_free) => self.last_used.lock().unwrap_or_else(PoisonError::into_inner).elapsed(),
+            Err(_) => Duration::ZERO,
+        }
     }
 
     /// Reads the next part, or the end of the file, and sends its rows to Postgres.

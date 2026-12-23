@@ -6,7 +6,10 @@ pub mod pg;
 pub mod sql;
 pub mod store;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+
+/// How long an import may wait for its next part.
+const IMPORT_IDLE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -14,6 +17,7 @@ pub struct AppState {
     pub store: Arc<store::Store>,
     pub sessions: Arc<pg::registry::Registry>,
     pub catalogs: Arc<pg::catalog::Catalogs>,
+    pub imports: Arc<pg::imports::Imports>,
     pub auth: Arc<http::auth::Auth>,
 }
 
@@ -24,6 +28,7 @@ impl AppState {
             auth: Arc::new(http::auth::Auth::new(&config)),
             sessions: Arc::new(pg::registry::Registry::new(Default::default())),
             catalogs: Arc::new(pg::catalog::Catalogs::new()),
+            imports: Arc::new(pg::imports::Imports::new(IMPORT_IDLE)),
             config: Arc::new(config),
             store: Arc::new(store),
         }

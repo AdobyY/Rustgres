@@ -14,9 +14,12 @@ const LIMITS = {
   "First page load, compressed": [300, "KB"],
   "Idle memory": [30, "MB"],
   "Memory while reading 1,000,000 rows": [60, "MB"],
+  "Memory while importing 1,000,000 rows": [60, "MB"],
 };
 const ROWS = 1_000_000;
 const PAGE = 500;
+/** The largest part of a file that the server takes. */
+const PART = 8 * 1024 * 1024;
 const IMAGE = "rustgres:budget";
 const APP = "rustgres-budget-app";
 const DB = "rustgres-budget-db";
@@ -157,6 +160,29 @@ try {
   if (count !== ROWS) throw new Error(`Wrong count ${count}`);
   results["Memory while reading 1,000,000 rows"] = Math.max(memory(), peakMemory());
   console.log(`Average time per ${PAGE}-row page: ${perPage.toFixed(1)} ms`);
+
+  await run("create table imported (id bigint, hash text, note varchar(200))");
+  const columns = ["id", "hash", "note"];
+  const wanted = { schema: "public", table: "imported", format: { type: "csv" }, seen: columns };
+  wanted.columns = columns.map((name) => ({ from: name, to: name }));
+  const { id } = JSON.parse(await call("/api/connections/env/imports", json(wanted)));
+  const importing = Date.now();
+  let number = 0;
+  const send = (body) => call(`/api/imports/${id}/chunks/${number++}`, { method: "PUT", body });
+  let part = `${columns.join(",")}\n`;
+  for (let row = 1; row <= ROWS; row++) {
+    part += `${row},${"0123456789abcdef".repeat(2)},"${"x".repeat(200)}"\n`;
+    if (part.length > PART - 1000) {
+      await send(part);
+      part = "";
+    }
+  }
+  await send(part);
+  const { inserted } = JSON.parse(await call(`/api/imports/${id}/finish`, { method: "POST" }));
+  if (inserted !== ROWS) throw new Error(`Imported ${inserted} rows`);
+  // The highest value so far, so this step must stay the last one.
+  results["Memory while importing 1,000,000 rows"] = Math.max(memory(), peakMemory());
+  console.log(`Time to import ${ROWS} rows: ${((Date.now() - importing) / 1000).toFixed(1)} s`);
 } catch (e) {
   report(String(e.message).replaceAll("\n", "%0A"));
   throw e;

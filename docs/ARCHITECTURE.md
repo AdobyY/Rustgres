@@ -9,6 +9,7 @@ Browser: Svelte + CodeMirror            web/src
    │ HTTP: JSON, and rows as NDJSON
 Rust binary: Axum                       server/src
    ├─ http/      routes, login, headers, the embedded interface
+   ├─ import/    reads rows from CSV and JSON files
    ├─ sql/       splits, classifies and masks SQL
    ├─ pg/        everything that talks to Postgres
    └─ store/     SQLite in the data folder
@@ -29,6 +30,8 @@ place that opens one.
 - Each saved connection has one more for the schema tree, completion and
   details, in `pg/catalog.rs`. It has short timeouts and an empty `search_path`,
   and does not see a tab's uncommitted changes.
+- Each import has its own, an `Import` in `pg/import.rs`. `pg/imports.rs` finds it
+  by its id, and undoes it when nothing has used it for 10 minutes.
 
 **Running a query.** `Session::run` splits the script and runs one statement at
 a time. A plain query becomes a scrollable server cursor inside a transaction,
@@ -46,6 +49,13 @@ is one transaction, and each statement must affect exactly one row.
 
 **Refining and exporting.** `pg/refine.rs` wraps a query to sort and filter it.
 `pg/export.rs` encodes rows one at a time, straight from the open cursor.
+
+**Importing.** A file arrives in numbered parts. `import/` turns each into rows,
+which go through `COPY` into a temporary table of texts, a small piece at a time.
+At the end, `pg/import/check.rs` checks every value against its column's type, one
+`INSERT … SELECT` moves the rows, and the transaction is committed. An import
+that fails, is cancelled or is dropped halfway loses its connection, so Postgres
+undoes all of it.
 
 **Stored data.** One SQLite connection behind a lock. Handlers reach it through
 `AppState::with_store`, which moves the work to a thread that may block.
@@ -75,6 +85,8 @@ what Postgres said, as received.
 
 - Quote names with `edit::quote` and values with `ddl::literal`, or send values
   as parameters. Never build SQL from raw input.
+- Never cast an imported value that was not checked. An explicit cast cuts a long
+  text short without an error.
 - A saved password goes only to the host and port it was saved for.
 - Work that must finish cannot live only in a request handler, because the
   handler is dropped when the browser disconnects.

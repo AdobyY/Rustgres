@@ -1,31 +1,13 @@
 mod common;
 
-use common::{TestDb, app::App, both};
-use futures_util::StreamExt;
-use serde_json::{Value, json};
-use std::time::{Duration, Instant};
-use tokio::{
-    io::AsyncWriteExt,
-    net::{TcpListener, TcpStream},
+use common::{
+    app::{App, connected, form, hang_up, running, until},
+    both,
 };
+use futures_util::StreamExt;
+use serde_json::json;
+use std::time::{Duration, Instant};
 use tokio_postgres::Client;
-
-fn form(db: &TestDb) -> Value {
-    let c = &db.config;
-    json!({
-        "name": "shop", "host": c.host, "port": c.port, "database": c.database, "user": c.user,
-        "password": c.password, "sslMode": "disable", "caCert": null, "readOnly": false,
-        "color": "green",
-    })
-}
-
-/// A logged-in app with one saved connection, and its id.
-async fn connected(db: &TestDb) -> (App, String) {
-    let app = App::new().login().await;
-    let id =
-        app.post("/api/connections", form(db)).await.ok().json()["id"].as_str().unwrap().into();
-    (app, id)
-}
 
 async fn run(app: &App, tab: &str, connection: &str, script: &str) -> common::Output {
     let body = json!({ "connectionId": connection, "script": script });
@@ -362,46 +344,6 @@ async fn a_saved_password_goes_only_to_its_server() {
         app.put(&format!("/api/connections/{id}"), moved).await.ok();
     })
     .await;
-}
-
-/// Sends a request over a real connection, waits until `started` is true in the database, and
-/// hangs up without reading the reply.
-async fn hang_up(app: &App, request: (&str, Value), client: &Client, started: &str) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = app.router();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-
-    let (request, body) = (request.0, request.1.to_string());
-    let request = format!(
-        "{request} HTTP/1.1\r\nhost: localhost\r\ncookie: {}\r\n\
-         content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
-        app.cookie(),
-        body.len()
-    );
-    let mut browser = TcpStream::connect(address).await.unwrap();
-    browser.write_all(request.as_bytes()).await.unwrap();
-    until(client, started).await;
-}
-
-/// Waits until a condition is true in the database.
-async fn until(client: &Client, condition: &str) {
-    let sql = format!("SELECT {condition}");
-    for _ in 0..200 {
-        if client.query_one(&sql, &[]).await.unwrap().get(0) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("this did not become true within 10 seconds: {condition}");
-}
-
-/// A condition: a statement that contains `text` is running in another session.
-fn running(text: &str) -> String {
-    format!(
-        "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
-         AND state = 'active' AND pid <> pg_backend_pid() AND strpos(query, '{text}') > 0)"
-    )
 }
 
 /// The first column of each row. Also checks that no session is left inside a transaction.
