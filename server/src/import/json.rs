@@ -3,7 +3,7 @@
 use super::{Broken, MAX_COLUMNS, MAX_NAMES, MAX_ROW, Table, Value};
 use serde::{
     Deserialize, Deserializer,
-    de::{IgnoredAny, MapAccess, Visitor},
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::value::RawValue;
 use std::{borrow::Cow, collections::HashMap, fmt};
@@ -380,6 +380,45 @@ impl<'de, F: FnMut(Cow<'de, str>, &'de str)> Visitor<'de> for Pairs<F> {
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
         while let Some((Name(name), raw)) = map.next_entry::<Name, &RawValue>()? {
             (self.0)(name, raw.get());
+        }
+        Ok(())
+    }
+}
+
+/// Calls `each` with every value of a JSON list, in order. `name` is the column it belongs to.
+/// Fails when Postgres cannot store one of them.
+pub fn each_item(
+    name: &str,
+    list: &str,
+    each: impl FnMut(Value) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut result = Ok(());
+    let items = Items { name, each, result: &mut result };
+    let read = serde_json::Deserializer::from_str(list).deserialize_seq(items);
+    read.map_err(|_| format!("The value of \"{name}\" is not a valid list."))?;
+    result
+}
+
+/// Hands items over one by one, because all of them together can take far more memory than their
+/// text.
+struct Items<'a, F> {
+    name: &'a str,
+    each: F,
+    result: &'a mut Result<(), String>,
+}
+
+impl<'de, F: FnMut(Value) -> Result<(), String>> Visitor<'de> for Items<'_, F> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut items: A) -> Result<(), A::Error> {
+        while let Some(raw) = items.next_element::<&RawValue>()? {
+            if self.result.is_ok() {
+                *self.result = value(self.name, raw.get()).and_then(&mut self.each);
+            }
         }
         Ok(())
     }

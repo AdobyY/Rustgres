@@ -1,6 +1,6 @@
 //! Reads CSV with a state machine, so that a part can end anywhere.
 
-use super::{BYTE_ORDER_MARK, Broken, Csv, MAX_COLUMNS, MAX_ROW, Table, Value};
+use super::{BYTE_ORDER_MARK, Broken, Csv, MAX_COLUMNS, MAX_EMPTY, MAX_ROW, Table, Value};
 use std::{
     collections::{HashMap, HashSet},
     str::Utf8Error,
@@ -141,6 +141,11 @@ impl Parser {
                 self.end_row(table)?;
             } else if table.columns.is_empty() && !self.header {
                 self.empty += 1;
+                if self.empty > MAX_EMPTY {
+                    let message =
+                        format!("The file starts with more than {MAX_EMPTY} empty lines.");
+                    return Err(Broken::new(self.line, message));
+                }
             }
             self.line += 1;
             self.row_line = self.line;

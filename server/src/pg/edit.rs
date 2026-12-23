@@ -13,7 +13,7 @@ pub fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn target(meta: &TableMeta) -> String {
+pub(super) fn target(meta: &TableMeta) -> String {
     format!("{}.{}", quote(&meta.schema), quote(&meta.name))
 }
 
@@ -75,7 +75,7 @@ pub enum Change {
     Delete { key: Vec<String>, xmin: String },
 }
 
-fn find<'a>(meta: &'a TableMeta, name: &str) -> Result<&'a ColumnMeta, String> {
+pub(super) fn find<'a>(meta: &'a TableMeta, name: &str) -> Result<&'a ColumnMeta, String> {
     let found = meta.columns.iter().find(|column| column.name == name);
     found.ok_or_else(|| format!("The table has no column {name}."))
 }
