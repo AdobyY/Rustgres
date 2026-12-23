@@ -1,5 +1,7 @@
 use rustgres::import::{
-    Broken, Csv, Format, MAX_COLUMNS, MAX_ROW, Reader, Row, Value, csv::guess_delimiter,
+    Broken, Csv, Format, MAX_COLUMNS, MAX_ROW, Reader, Row, Value,
+    csv::guess_delimiter,
+    detect::{Detector, Kind},
 };
 use serde_json::json;
 
@@ -581,4 +583,152 @@ fn json_must_be_utf8() {
     // The encoding of the whole file is wrong, not only this line.
     let (_, rows, broken) = read(&Format::Jsonl, b"{\"a\":1}\n{\"a\":\"\xff\"}\n{\"a\":2}");
     assert_eq!((rows.len(), broken.unwrap().line), (1, 2));
+}
+
+fn kind(typed: bool, values: &[Value]) -> Kind {
+    let mut detector = Detector::new(typed);
+    values.iter().for_each(|value| detector.add(value));
+    detector.kind()
+}
+
+/// The type of a CSV column. `NULL` stands for a NULL.
+fn kind_of(values: &[&str]) -> Kind {
+    let value = |v: &&str| if *v == "NULL" { Value::Null } else { text(v) };
+    kind(false, &values.iter().map(value).collect::<Vec<_>>())
+}
+
+#[test]
+fn types_from_text() {
+    let cases: &[(&[&str], Kind)] = &[
+        (&["t", "FALSE"], Kind::Boolean),
+        (&["true", "f"], Kind::Boolean),
+        (&["1", "-20", "NULL"], Kind::Bigint),
+        (&["0", "9223372036854775807", "-9223372036854775808"], Kind::Bigint),
+        (&["1", "2.50", "1e5"], Kind::Numeric),
+        (&["2.50", "1"], Kind::Numeric),
+        (&["9223372036854775808"], Kind::Numeric),
+        (&["0.05", "-1.5E-3", "1e400"], Kind::Numeric),
+        (&["2024-02-29"], Kind::Date),
+        (&["2000-02-29", "NULL", "9999-12-31"], Kind::Date),
+        (&["2024-02-29", "2024-01-01T10:00", "2024-01-01 10:00:59.123456"], Kind::Timestamp),
+        (&["2024-01-01T10:00", "2024-02-29"], Kind::Timestamp),
+        (
+            &["2024-01-01T10:00:00Z", "2024-01-01 10:00:00+05:30", "2024-01-01 10:00:00-03"],
+            Kind::Timestamptz,
+        ),
+        (&["2024-01-01 10:00:00.5+0530"], Kind::Timestamptz),
+        (
+            &["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"],
+            Kind::Uuid,
+        ),
+        (&["{\"a\":1}", "[1]"], Kind::Jsonb),
+        (&["{\"a\":{\"b\":[1.5,-2,\"x\",null,true]},\"b\":{}}"], Kind::Jsonb),
+    ];
+    for (values, expected) in cases {
+        assert_eq!(kind_of(values), *expected, "{values:?}");
+    }
+}
+
+#[test]
+fn values_that_would_change_are_text() {
+    let cases: &[&[&str]] = &[
+        &["01234"],
+        &["-01"],
+        &["+5"],
+        &["0", "yes"],
+        &["yes"],
+        &["1", "t"],
+        &["2023-02-29"],
+        &["1900-02-29"],
+        &["2024-13-01"],
+        &["2024-00-01"],
+        &["2024-01-00"],
+        &["2024-04-31"],
+        &["0000-01-01"],
+        &["2024-1-01"],
+        &["2024-01-01T25:00"],
+        &["2024-01-01T24:00"],
+        &["2024-01-01T10:60"],
+        &["2024-01-01T10:00:60"],
+        &["2024-01-01T10"],
+        &["2024-01-01T"],
+        &["2024-01-01T10:00:00."],
+        &["2024-01-01 10:00:00.1234567"],
+        &["2024-01-01 10:00:00+16"],
+        &["2024-01-01 10:00:00+05:"],
+        &["2024-01-01 10:00:00+05:60"],
+        &["2024-01-01 10:00:00Zx"],
+        &["2024-01-01Z"],
+        &["{1,2}"],
+        &["2024-01-01 10:00:00Z", "2024-01-01 10:00:00"],
+        &["2024-01-01 10:00:00Z", "2024-01-01"],
+        &[""],
+        &["1", ""],
+        &[" 1"],
+        &["1 "],
+        // Postgres has no negative zero.
+        &["-0"],
+        &["-0.00"],
+        &["1."],
+        &[".5"],
+        &["1e"],
+        &["1e+"],
+        &["-"],
+        &["NaN"],
+        // More digits than a `numeric` can have.
+        &["1e131072"],
+        &["1e-16384"],
+        &["1e99999999999999999999"],
+        &["a0eebc999c0b4ef8bb6d6bb9bd380a11"],
+        &["g0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"],
+        &["\"a\""],
+        &[" [1]"],
+        &["[1"],
+        // `jsonb` keeps only the last of them.
+        &["{\"a\":1,\"a\":2}"],
+        &["[{\"b\":{\"a\":1,\"\\u0061\":2}}]"],
+        // `jsonb` cannot store it.
+        &["[\"\\u0000\"]"],
+        &["{\"\\u0000\":1}"],
+        &["é"],
+        &["2024-01-0é"],
+    ];
+    for values in cases {
+        assert_eq!(kind_of(values), Kind::Text, "{values:?}");
+    }
+    assert_eq!(kind_of(&["1e131071", "1e-16383"]), Kind::Numeric);
+}
+
+#[test]
+fn no_values_are_text() {
+    assert_eq!(kind_of(&[]), Kind::Text);
+    assert_eq!(kind_of(&["NULL", "NULL"]), Kind::Text);
+}
+
+#[test]
+fn json_says_what_is_text() {
+    let json = |text: &str| Value::Json(text.into());
+    let cases = [
+        (vec![text("5")], Kind::Text),
+        (vec![text("true")], Kind::Text),
+        (vec![text("[1]")], Kind::Text),
+        (vec![number("5")], Kind::Bigint),
+        (vec![number("5"), number("5.0")], Kind::Numeric),
+        (vec![Value::Bool(true), Value::Null], Kind::Boolean),
+        (vec![json("{\"a\" : 1}"), json("[]")], Kind::Jsonb),
+        (vec![json("{\"a\":1,\"a\":2}")], Kind::Text),
+        (vec![text("2024-02-29")], Kind::Date),
+        (vec![text("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")], Kind::Uuid),
+        (vec![number("5"), text("5")], Kind::Text),
+        (vec![text("a"), number("5")], Kind::Text),
+        (vec![number("1"), Value::Bool(true)], Kind::Text),
+    ];
+    for (values, expected) in cases {
+        assert_eq!(kind(true, &values), expected, "{values:?}");
+    }
+}
+
+#[test]
+fn types_have_the_names_of_postgres() {
+    assert_eq!(json!([Kind::Timestamptz, Kind::Bigint]), json!(["timestamptz", "bigint"]));
 }

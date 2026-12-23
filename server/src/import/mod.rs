@@ -1,6 +1,7 @@
 //! Reads rows from a file that arrives in parts.
 
 pub mod csv;
+pub mod detect;
 mod json;
 
 use serde::Deserialize;
