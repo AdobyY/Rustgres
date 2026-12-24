@@ -135,6 +135,50 @@ async fn texts_arrive_unchanged() {
     .await;
 }
 
+/// Texts of more than 1,024 bytes are escaped only while they are sent, in pieces of 65,536 bytes.
+#[tokio::test]
+async fn long_texts_and_control_characters_arrive_unchanged() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(n int, v text)").await.unwrap();
+        let control: String = ('\u{1}'..='\u{1f}').collect();
+        let mut values: Vec<String> = ('\u{1}'..='\u{1f}').map(String::from).collect();
+        values.push(control.clone() + "\u{7f}\"\\");
+        for limit in [1024, 65_536, 131_072] {
+            values.push(control.repeat(limit / control.len() + 1));
+            for size in limit - 1..=limit + 1 {
+                values.push("\\".repeat(size));
+                // Each of the four bytes of a character comes last before the limit once.
+                for before in 0..4 {
+                    let mut text = "x".repeat(before) + &"🦀".repeat((size - before) / 4);
+                    text += &"y".repeat(size - text.len());
+                    values.push(text);
+                }
+            }
+        }
+        let quoted = |text: &String| format!("\"{}\"", text.replace('"', "\"\""));
+        let csv = (0..).zip(&values).map(|(n, value): (i32, _)| format!("{n},{}\n", quoted(value)));
+        let rows: Vec<Value> =
+            (0..).zip(&values).map(|(n, value): (i32, _)| json!({ "n": n, "v": value })).collect();
+        let files = [
+            ("csv", format!("n,v\n{}", csv.collect::<String>())),
+            ("json", json!(rows).to_string()),
+            ("jsonl", rows.iter().map(|row| format!("{row}\n")).collect()),
+        ];
+        for (format, file) in files {
+            import(&db, same(format, "t", &["n", "v"]), &file).await.unwrap();
+            let rows = client.query("select v from t order by n", &[]).await.unwrap();
+            assert_eq!(rows.len(), values.len(), "{format}");
+            for (row, value) in rows.iter().zip(&values) {
+                let start: String = value.chars().take(5).collect();
+                assert!(row.get::<_, &str>(0) == value, "{format}: {start:?}, {}", value.len());
+            }
+            client.batch_execute("truncate t").await.unwrap();
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn every_kind_of_type() {
     both(|db| async move {
