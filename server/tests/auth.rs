@@ -186,17 +186,19 @@ async fn a_browser_stays_known_after_a_restart() {
 }
 
 #[tokio::test]
-async fn a_new_password_or_key_makes_every_browser_a_stranger() {
+async fn a_new_key_makes_every_browser_a_stranger_but_a_new_password_does_not() {
     let dir = tempfile::tempdir().unwrap();
-    let app = app_in(dir.path(), Some([7; 32]), "old password");
-    let known = device_cookie(&login(&app, "old password", "").await.ok());
+    let known = device(&app_in(dir.path(), Some([7; 32]), PASSWORD), "").await;
+
+    let app = app_in(dir.path(), Some([7; 32]), "another password");
+    fail(&app, "", 5).await;
+    assert_blocked(&app, "").await;
+    assert_eq!(login(&app, "another password", &known).await.status, StatusCode::NO_CONTENT);
     drop(app);
-    for key in [[7; 32], [8; 32]] {
-        let password = if key == [7; 32] { PASSWORD } else { "old password" };
-        let app = app_in(dir.path(), Some(key), password);
-        fail(&app, &known, 5).await;
-        assert_eq!(login(&app, password, "").await.status, StatusCode::TOO_MANY_REQUESTS);
-    }
+
+    let app = app_in(dir.path(), Some([8; 32]), PASSWORD);
+    fail(&app, &known, 5).await;
+    assert_blocked(&app, "").await;
 }
 
 #[tokio::test]

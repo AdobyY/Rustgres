@@ -20,6 +20,9 @@ const LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Shows that this browser has logged in before. It never logs anybody in.
 const DEVICE_COOKIE: &str = "rustgres_device";
 const DEVICE_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+/// What device cookies are encrypted for. This can never be the id of a connection. It does not
+/// depend on the password, because then a cookie and the key would be enough to try guesses.
+const DEVICE_PURPOSE: &str = "device cookie";
 /// How many devices can have failures of their own. Each one is another chance to guess.
 const MAX_DEVICES: usize = 20;
 const FREE_FAILURES: u32 = 5;
@@ -30,9 +33,6 @@ pub struct Auth {
     password: [u8; 32],
     secure_cookie: bool,
     cipher: Cipher,
-    /// What device cookies are encrypted for. It contains the password's hash, so that a new
-    /// password makes the old cookies useless, and can never be the id of a connection.
-    device_purpose: String,
     state: Mutex<Logins>,
 }
 
@@ -60,12 +60,10 @@ struct Tokens {
 
 impl Auth {
     pub fn new(config: &Config, cipher: Cipher) -> Auth {
-        let password = hash(&config.password);
         Auth {
-            password,
+            password: hash(&config.password),
             secure_cookie: config.secure_cookie,
             cipher,
-            device_purpose: format!("device cookie {}", hex(&password)),
             state: Mutex::default(),
         }
     }
@@ -77,7 +75,7 @@ impl Auth {
     /// The id in a device cookie, if this server made it.
     fn device(&self, headers: &HeaderMap) -> Option<String> {
         let encrypted = unhex(cookie(headers, DEVICE_COOKIE)?)?;
-        self.cipher.decrypt(&self.device_purpose, &encrypted).ok()
+        self.cipher.decrypt(DEVICE_PURPOSE, &encrypted).ok()
     }
 
     /// Checks the password and starts a session.
@@ -120,7 +118,7 @@ impl Auth {
         let session = random::<32>()?;
         // A known browser keeps its id, so that logging in again does not add a counter.
         let device = device.map_or_else(random::<16>, Ok)?;
-        let device = self.cipher.encrypt(&self.device_purpose, &device);
+        let device = self.cipher.encrypt(DEVICE_PURPOSE, &device);
         let device = hex(&device.map_err(|e| ApiError::from(e).into_response())?);
         state.sessions.retain(|_, expiry| *expiry > now);
         state.sessions.insert(hash(&session), now + LIFETIME);
