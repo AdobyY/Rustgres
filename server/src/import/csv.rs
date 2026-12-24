@@ -1,6 +1,9 @@
 //! Reads CSV with a state machine, so that a part can end anywhere.
 
-use super::{BYTE_ORDER_MARK, Broken, Csv, MAX_COLUMNS, MAX_ROW, Table, Value};
+use super::{
+    BYTE_ORDER_MARK, Broken, Csv, MAX_COLUMNS, MAX_EMPTY, MAX_ROW, Table, Value, append, clear,
+    shorten,
+};
 use std::{
     collections::{HashMap, HashSet},
     str::Utf8Error,
@@ -141,6 +144,11 @@ impl Parser {
                 self.end_row(table)?;
             } else if table.columns.is_empty() && !self.header {
                 self.empty += 1;
+                if self.empty > MAX_EMPTY {
+                    let message =
+                        format!("The file starts with more than {MAX_EMPTY} empty lines.");
+                    return Err(Broken::new(self.line, message));
+                }
             }
             self.line += 1;
             self.row_line = self.line;
@@ -245,7 +253,7 @@ impl Parser {
 
     fn keep(&mut self, bytes: &[u8]) {
         if self.count < self.width {
-            self.text.extend_from_slice(bytes);
+            append(&mut self.text, bytes);
         }
     }
 
@@ -261,7 +269,7 @@ impl Parser {
     fn end_row(&mut self, table: &mut Table) -> Result<(), Broken> {
         self.end_field();
         self.add_row(table)?;
-        self.text.clear();
+        clear(&mut self.text);
         self.fields.clear();
         self.count = 0;
         self.size = 0;
@@ -325,7 +333,7 @@ impl Parser {
         }
         let zero = self.text.iter().position(|&byte| byte == 0)?;
         let field = self.fields.partition_point(|field| field.end <= zero);
-        let name = columns.get(field)?;
+        let name = shorten(columns.get(field)?);
         Some(format!("The value of \"{name}\" holds a zero byte, which Postgres cannot store."))
     }
 }

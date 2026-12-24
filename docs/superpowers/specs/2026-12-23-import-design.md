@@ -35,7 +35,10 @@ confirmation that names the table.
 The browser reads the file in parts, decodes them to UTF-8 and sends them in
 order, at most 8 MB at a time. Decoding is strict: bytes that do not fit the
 chosen encoding stop the import, because replacement characters would be a
-silent loss. The server never holds more than one part.
+silent loss. The server holds one part, and the row that has not ended yet, but
+never the file. While it takes a row apart it holds the row twice, and a list
+three times while it becomes an array. Measured in all: 16 MB for a file of
+short rows, 44 MB for a row of 15 MB, and 70 MB for a list of 15 MB.
 
 ### CSV
 
@@ -65,7 +68,9 @@ silent loss. The server never holds more than one part.
 - A name that an object lacks is NULL. A name that appears twice in one object
   makes the row invalid.
 - Numbers keep every digit. Objects and lists keep their text.
-- A list becomes an array when the target column is one.
+- A list becomes an array when the target column is one. An object, or an empty
+  list inside a list, is then an invalid value.
+- A file without any object imports no rows.
 - A line of JSONL that is not an object is an invalid row. A mistake in a JSON
   file stops the import, because the end of the row is unknown.
 
@@ -89,37 +94,63 @@ therefore text. A JSON string is never taken for a number or a boolean.
 | `POST /api/connections/{id}/imports/preview` | Reads the first part of a file. Returns names, suggested types, rows and warnings |
 | `POST /api/connections/{id}/imports` | Checks the target, the columns and the strategy. Returns an id and the SQL |
 | `PUT /api/imports/{import}/chunks/{n}` | Takes the next part. Returns how many rows were read |
-| `POST /api/imports/{import}/finish` | Writes to the table. Returns the counts and the invalid rows |
+| `POST /api/imports/{import}/finish` | Takes the number of parts, so that a lost one is noticed. Writes to the table. Returns the counts and the invalid rows |
 | `DELETE /api/imports/{import}` | Cancels, and undoes everything |
 
 An import has its own connection, so tabs stay usable, and one transaction:
 
 1. The rows go through `COPY` into a temporary table with a line number and one
-   text column for each chosen column.
+   JSON object, which holds a text for each chosen column. So a row can be as
+   wide as a table allows.
 2. Every value is checked against the full type of its column, including its
-   length and precision. An explicit cast would cut a long text short without a
-   word, so nothing is cast before it was checked. Postgres 16 and later check
-   with `pg_input_is_valid`. Postgres 15, and types that do not support it, use a
-   temporary function that catches the error.
+   length and precision, by the function that will read it for the table. A cast
+   would cut a long text short without a word, and users can define their own.
+   Postgres 16 and later check with `pg_input_is_valid`. Postgres 15, and types
+   that do not support it, use temporary functions that catch the error.
 3. One `INSERT … SELECT` moves the rows. It is the SQL that was shown.
 
 **Append** inserts. **Replace** first runs `DELETE` in the same transaction, so
 that foreign keys and triggers apply. **Upsert** uses `ON CONFLICT` on a chosen
 primary key or unique constraint, and either updates the row or leaves it.
 
+- Postgres rounds a number with more decimals than its column keeps, and does not
+  call that an error. The preview warns about it. As with any `INSERT`, it also
+  drops the time of day for `date`, the offset for `timestamp` and the smaller
+  units for `interval year` and the like, and rounds what a `real` cannot hold.
+- A text that is too long for `varchar(n)`, `name` or `"char"` is an invalid
+  value, also in an array, even where Postgres would cut it without an error.
+  Postgres also cuts such texts deeper inside a value, and there it is not
+  detected: in the fields of a composite type, in an array whose elements are a
+  domain over an array, and in a range over `name`.
 - An invalid row stops the import, unless the user chose to skip such rows. The
   result then lists the first 1,000, with their total.
 - A constraint that fails always stops the import.
+- A database that is not in UTF-8 may have no place for a character. That stops
+  the import while the file is being sent. The message names the character, but
+  not the line, because Postgres only counts the lines of what it was sent.
 - The same key twice in one file is an error, because the result would depend on
   the order.
 - Names in later rows that the preview did not show are not imported. The result
   lists them.
 - Columns that Postgres always fills in are not offered. Views, foreign tables
   and read-only connections are refused.
+- The values are judged by the columns as they were when the import began. Before
+  the check the table is locked as an `INSERT` locks it. The import is refused
+  when the name means another table or a view by then, when a chosen column is
+  gone, was replaced, or has another type, length or precision, or when the name
+  of its type means another type. A change that does not touch the chosen columns,
+  such as a new one that may be NULL, is no reason to stop.
 - An import that is idle for 10 minutes is undone. One that is being written
   finishes when the browser leaves, because the user has confirmed it.
-- A role without the right to create temporary tables gets a message that says
-  so.
+- An import is undone at once when its saved connection is deleted. When the
+  connection is changed in anything but its name and colour, the next request of
+  the import undoes it, and nothing is written.
+- When the connection is lost while Postgres saves the rows, nobody can know how
+  it ended. The answer says so, however often one asks.
+- A role without the right to create temporary tables, to use the schema of a
+  column's type, or to use PL/pgSQL where the check needs it, gets a message that
+  says so. An `INSERT` of a literal does not need the right to that schema, but an
+  import has to name the type.
 
 ## Approaches considered
 

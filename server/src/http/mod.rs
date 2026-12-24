@@ -2,6 +2,7 @@ pub mod auth;
 mod catalog;
 mod connections;
 mod files;
+mod imports;
 mod library;
 mod tabs;
 
@@ -12,7 +13,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     middleware::{Next, from_fn, from_fn_with_state},
     response::Response,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
@@ -41,6 +42,14 @@ pub fn router(state: AppState) -> Router {
         .route("/connections/{id}/catalog/schema", get(catalog::schema))
         .route("/connections/{id}/catalog/statement", get(catalog::statement))
         .route("/connections/{id}/catalog/diagram", get(catalog::diagram))
+        .route("/connections/{id}/imports/preview", post(imports::preview))
+        .route("/connections/{id}/imports", post(imports::begin))
+        .route(
+            "/imports/{import}/chunks/{n}",
+            put(imports::part).layer(DefaultBodyLimit::max(imports::PART_LIMIT)),
+        )
+        .route("/imports/{import}/finish", post(imports::finish))
+        .route("/imports/{import}", delete(imports::cancel))
         .route("/tabs", get(tabs::list))
         .route("/tabs/{id}", put(tabs::save).delete(tabs::delete))
         .route("/tabs/{id}/run", post(tabs::run))

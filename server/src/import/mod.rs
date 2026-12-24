@@ -2,9 +2,9 @@
 
 pub mod csv;
 pub mod detect;
-mod json;
+pub mod json;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::mem;
 
 /// The most columns that a Postgres table can have.
@@ -12,8 +12,17 @@ pub const MAX_COLUMNS: usize = 1600;
 /// The most bytes in one row, so that a forgotten quote cannot fill the memory.
 pub const MAX_ROW: usize = 16 * 1024 * 1024;
 
+/// How much memory stays reserved for the next row after a long one.
+const MAX_KEPT: usize = 1024 * 1024;
 /// The most bytes in all names of a JSON file, because they stay in memory.
 const MAX_NAMES: usize = 1024 * 1024;
+
+/// The most empty lines before the first row of a CSV file without names. They become rows all at
+/// once when that row turns out to have one column.
+pub const MAX_EMPTY: u64 = 1_000_000;
+
+/// The most bytes of a text that a message repeats.
+pub const MAX_MESSAGE: usize = 500;
 
 const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 
@@ -73,7 +82,7 @@ pub struct Row {
 }
 
 /// Why the rest of a file cannot be read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Broken {
     pub line: u64,
     pub message: String,
@@ -105,17 +114,46 @@ impl Broken {
     }
 }
 
+/// Cuts a long message, or a long name in one. Both can be as long as a row, and a file can have
+/// very many mistakes.
+pub fn shorten(text: &str) -> String {
+    match text.get(..text.floor_char_boundary(MAX_MESSAGE)) {
+        Some(start) if start.len() < text.len() => format!("{start}…"),
+        _ => text.to_owned(),
+    }
+}
+
+/// Adds to the text of an unfinished row. A row has a limit, so its buffer needs no more either,
+/// though `Vec` would double it.
+fn append(row: &mut Vec<u8>, more: &[u8]) {
+    let needed = row.len() + more.len();
+    if needed > row.capacity() {
+        let wanted = (row.capacity() * 2).min(MAX_ROW).max(needed);
+        row.reserve_exact(wanted - row.len());
+    }
+    row.extend_from_slice(more);
+}
+
+/// Makes room for the next row, and gives the memory of a long one back.
+fn clear(row: &mut Vec<u8>) {
+    row.clear();
+    row.shrink_to(MAX_KEPT);
+}
+
+/// Takes each row, with the names of the columns that are known by then.
+type Each<'a> = &'a mut dyn FnMut(&[String], Row);
+
 /// Where a parser of any format puts what it reads.
 struct Table<'a> {
     columns: &'a mut Vec<String>,
     count: &'a mut u64,
-    each: &'a mut dyn FnMut(Row),
+    each: Each<'a>,
 }
 
 impl Table<'_> {
     fn add(&mut self, line: u64, values: Result<Vec<Value>, String>) {
         *self.count += 1;
-        (self.each)(Row { number: *self.count, line, values });
+        (self.each)(self.columns, Row { number: *self.count, line, values });
     }
 }
 
@@ -164,15 +202,20 @@ impl Reader {
         Ok(Reader { parser, columns: Vec::new(), count: 0, mark: 0, broken: None })
     }
 
-    /// Takes the next part and calls `each` with every row that it completes.
+    /// Takes the next part and calls `each` with every row that it completes, and with the names
+    /// known by then.
     ///
     /// Rows can take far more memory than their text, so they are handed over one by one.
-    pub fn push(&mut self, part: &[u8], mut each: impl FnMut(Row)) -> Result<(), Broken> {
+    pub fn push(
+        &mut self,
+        part: &[u8],
+        mut each: impl FnMut(&[String], Row),
+    ) -> Result<(), Broken> {
         self.run(|reader| reader.read(part, &mut each))
     }
 
     /// Ends the file. Its last row comes only now when no line break follows it.
-    pub fn finish(&mut self, mut each: impl FnMut(Row)) -> Result<(), Broken> {
+    pub fn finish(&mut self, mut each: impl FnMut(&[String], Row)) -> Result<(), Broken> {
         self.run(|reader| {
             reader.end_mark(&mut each)?;
             let (parser, mut table) = reader.parts(&mut each);
@@ -192,11 +235,11 @@ impl Reader {
         self.broken.clone().map_or(Ok(()), Err)
     }
 
-    fn parts<'a>(&'a mut self, each: &'a mut dyn FnMut(Row)) -> (&'a mut Parser, Table<'a>) {
+    fn parts<'a>(&'a mut self, each: Each<'a>) -> (&'a mut Parser, Table<'a>) {
         (&mut self.parser, Table { columns: &mut self.columns, count: &mut self.count, each })
     }
 
-    fn read(&mut self, mut part: &[u8], each: &mut dyn FnMut(Row)) -> Result<(), Broken> {
+    fn read(&mut self, mut part: &[u8], each: Each) -> Result<(), Broken> {
         while let (Some(expected), Some((byte, rest))) =
             (BYTE_ORDER_MARK.get(self.mark), part.split_first())
         {
@@ -212,7 +255,7 @@ impl Reader {
     }
 
     /// Reads bytes that only began like a byte order mark as text.
-    fn end_mark(&mut self, each: &mut dyn FnMut(Row)) -> Result<(), Broken> {
+    fn end_mark(&mut self, each: Each) -> Result<(), Broken> {
         let found = mem::replace(&mut self.mark, BYTE_ORDER_MARK.len());
         match BYTE_ORDER_MARK.split_at_checked(found) {
             Some((text, [_, ..])) => {

@@ -1,9 +1,9 @@
 //! Reads the objects of a JSON list, or of the lines of a JSONL file.
 
-use super::{Broken, MAX_COLUMNS, MAX_NAMES, MAX_ROW, Table, Value};
+use super::{Broken, MAX_COLUMNS, MAX_NAMES, MAX_ROW, Table, Value, append, clear, shorten};
 use serde::{
     Deserialize, Deserializer,
-    de::{IgnoredAny, MapAccess, Visitor},
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::value::RawValue;
 use std::{borrow::Cow, collections::HashMap, fmt};
@@ -59,7 +59,7 @@ impl Lines {
                 Ok(()) => {}
             }
         }
-        self.rest.clear();
+        clear(&mut self.rest);
         Ok(())
     }
 }
@@ -218,7 +218,7 @@ impl List {
             Mistake::Names(broken) => broken,
         })?;
         self.line += line_breaks(object);
-        self.rest.clear();
+        clear(&mut self.rest);
         self.place = Place::AfterObject;
         Ok(())
     }
@@ -229,7 +229,7 @@ fn keep(rest: &mut Vec<u8>, more: &[u8], line: u64) -> Result<(), Broken> {
     if rest.len() + more.len() > MAX_ROW {
         return Err(Broken::too_large(line));
     }
-    rest.extend_from_slice(more);
+    append(rest, more);
     Ok(())
 }
 
@@ -293,6 +293,7 @@ impl Objects {
                 Err(reason) => invalid = Some(reason),
                 Ok(value) => match values.get_mut(place) {
                     Some(Some(_)) => {
+                        let name = shorten(&name);
                         invalid = Some(format!("The name \"{name}\" appears twice in the row."));
                     }
                     Some(empty) => *empty = Some(value),
@@ -336,6 +337,7 @@ fn value(name: &str, raw: &str) -> Result<Value, String> {
     Ok(match raw.as_bytes().first() {
         Some(b'"') => {
             let cannot = |what| {
+                let name = shorten(name);
                 format!("The value of \"{name}\" holds {what}, which Postgres cannot store.")
             };
             // Escapes such as `\ud83e` stand for one half of a pair.
@@ -380,6 +382,45 @@ impl<'de, F: FnMut(Cow<'de, str>, &'de str)> Visitor<'de> for Pairs<F> {
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
         while let Some((Name(name), raw)) = map.next_entry::<Name, &RawValue>()? {
             (self.0)(name, raw.get());
+        }
+        Ok(())
+    }
+}
+
+/// Calls `each` with every value of a JSON list, in order. `name` is the column it belongs to.
+/// Fails when Postgres cannot store one of them.
+pub fn each_item(
+    name: &str,
+    list: &str,
+    each: impl FnMut(Value) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut result = Ok(());
+    let items = Items { name, each, result: &mut result };
+    let read = serde_json::Deserializer::from_str(list).deserialize_seq(items);
+    read.map_err(|_| format!("The value of \"{}\" is not a valid list.", shorten(name)))?;
+    result
+}
+
+/// Hands items over one by one, because all of them together can take far more memory than their
+/// text.
+struct Items<'a, F> {
+    name: &'a str,
+    each: F,
+    result: &'a mut Result<(), String>,
+}
+
+impl<'de, F: FnMut(Value) -> Result<(), String>> Visitor<'de> for Items<'_, F> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut items: A) -> Result<(), A::Error> {
+        while let Some(raw) = items.next_element::<&RawValue>()? {
+            if self.result.is_ok() {
+                *self.result = value(self.name, raw.get()).and_then(&mut self.each);
+            }
         }
         Ok(())
     }

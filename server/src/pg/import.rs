@@ -1,0 +1,1003 @@
+//! Appends the rows of a file to a table, completely or not at all.
+//!
+//! The rows go into a temporary table first, each as a JSON object of texts. One statement then
+//! moves them, so that every row can be judged before any of them is written.
+//!
+//! `json_to_record` gives each text to the function that reads its type, with the length or
+//! precision. A cast would not do: it cuts texts, reads some intervals wrongly, and can be
+//! replaced by a user. A row of JSON also has no limit that the table itself does not have.
+//!
+//! The search path of the role stays as it is, because triggers may need it. It can put anything
+//! before `pg_catalog`, so every name in these statements says where it is from.
+
+mod check;
+
+use super::{
+    catalog::{self, TableMeta},
+    connect::{ConnConfig, Connected},
+    edit::{self, quote},
+    event::{FailKind, PgFail},
+};
+use crate::import::{Broken, Format, Reader, Row, Value, json::each_item, shorten};
+use futures_util::SinkExt;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    io::{Cursor, Write},
+    mem,
+    pin::pin,
+    sync::{
+        Arc, Mutex as SyncMutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+use tokio_postgres::{CancelToken, Client, Statement, error::SqlState, types::Type};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+/// About how much text goes to Postgres at a time.
+const PIECE: usize = 64 * 1024;
+/// Texts longer than this are escaped only while they are sent, because that can make them many
+/// times longer.
+const LONG: usize = 1024;
+/// How long a statement gets to stop before it is asked again.
+const CANCEL_AGAIN: Duration = Duration::from_secs(1);
+/// The most invalid values that are described.
+const MAX_PROBLEMS: usize = 1000;
+/// What to say when the rows were judged by a table that is not the same any more.
+const CHANGED: &str = "The table was changed after this import began, so nothing was written. \
+                       Import the file again.";
+/// The most dimensions that an array of Postgres can have.
+const MAX_DIMENSIONS: usize = 6;
+/// The temporary table.
+const STAGE: &str = "pg_temp.rustgres_import";
+/// What nobody can know after a connection was lost during `COMMIT`.
+const UNKNOWN: &str = "The connection was lost while Postgres was saving the rows, so they may be \
+                       in the table or not. Look before you import them again.";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Request {
+    pub schema: String,
+    pub table: String,
+    pub format: Format,
+    pub columns: Vec<Mapped>,
+    /// All names that the preview showed. Others are reported, because nobody chose to leave
+    /// them out.
+    pub seen: Vec<String>,
+}
+
+/// Which column of the file goes to which column of the table.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Mapped {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Progress {
+    /// How many rows of the file were read so far.
+    pub rows: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Problem {
+    pub row: u64,
+    pub line: u64,
+    /// The name in the file, shortened when it is long. Absent when the row as a whole is wrong.
+    pub column: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Problems {
+    /// How many rows are invalid.
+    pub rows: u64,
+    /// The first 1,000 mistakes, in the order of the file.
+    pub first: Vec<Problem>,
+}
+
+impl Problems {
+    /// Adds a row with one mistake.
+    fn add(&mut self, row: u64, line: u64, column: Option<&str>, message: &str) {
+        self.rows += 1;
+        if self.first.len() < MAX_PROBLEMS {
+            let column = column.map(shorten);
+            self.first.push(Problem { row, line, column, message: shorten(message) });
+        }
+    }
+}
+
+/// A name that the preview did not show, so that its values were left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unexpected {
+    pub name: String,
+    /// How many rows have a value for it.
+    pub rows: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Outcome {
+    pub read: u64,
+    /// Fewer than were read when a trigger or rule of the table skipped some.
+    pub inserted: u64,
+    pub unexpected: Vec<Unexpected>,
+}
+
+#[derive(Debug)]
+pub enum ImportFail {
+    Pg(PgFail),
+    Broken(Broken),
+    Invalid(Problems),
+    Refused(String),
+    /// Nothing happened, and the import is still open.
+    OutOfOrder {
+        expected: u64,
+    },
+    /// The import was finished, undone or has failed.
+    Ended,
+}
+
+impl From<PgFail> for ImportFail {
+    fn from(fail: PgFail) -> Self {
+        match fail.kind {
+            FailKind::Rejected => ImportFail::Refused(fail.message),
+            _ => ImportFail::Pg(fail),
+        }
+    }
+}
+
+impl From<tokio_postgres::Error> for ImportFail {
+    fn from(e: tokio_postgres::Error) -> Self {
+        ImportFail::Pg(e.into())
+    }
+}
+
+/// One import. It has a connection of its own and one transaction, which stays open until the
+/// import ends.
+pub struct Import {
+    sql: String,
+    token: CancelToken,
+    tls: MakeRustlsConnect,
+    lost: Arc<SyncMutex<Option<PgFail>>>,
+    cancelled: AtomicBool,
+    last_used: SyncMutex<Instant>,
+    stage: Mutex<Stage>,
+}
+
+enum Stage {
+    Open(Box<Open>),
+    /// Nothing was written.
+    Undone,
+    /// The connection was lost during `COMMIT`, so nobody can tell. Holds what to say about it.
+    Unknown(PgFail),
+    Committed(Outcome),
+}
+
+impl Stage {
+    /// Takes the open import out, and leaves `Undone`. Work that fails or is dropped halfway then
+    /// drops the connection, so that a file read in part can never be committed.
+    fn take(&mut self) -> Result<Box<Open>, ImportFail> {
+        match mem::replace(self, Stage::Undone) {
+            Stage::Open(open) => Ok(open),
+            ended => {
+                *self = ended;
+                Err(ImportFail::Ended)
+            }
+        }
+    }
+
+    /// The same, but only when `number` is the next part. Otherwise the import stays open.
+    fn take_at(&mut self, number: u64) -> Result<Box<Open>, ImportFail> {
+        match self {
+            Stage::Open(open) if open.next != number => {
+                Err(ImportFail::OutOfOrder { expected: open.next })
+            }
+            _ => self.take(),
+        }
+    }
+}
+
+struct Open {
+    client: Client,
+    copy: Statement,
+    reader: Reader,
+    rows: Rows,
+    /// What the values are made for.
+    layout: Layout,
+    /// Whether this Postgres can check values without a function of ours.
+    quick: bool,
+    /// The number of the next part.
+    next: u64,
+}
+
+impl Import {
+    pub async fn begin(config: &ConnConfig, request: Request) -> Result<Import, ImportFail> {
+        check_choice(&request)?;
+        if config.read_only {
+            return Err(ImportFail::Refused("This connection is read-only.".into()));
+        }
+        let reader = Reader::new(&request.format).map_err(ImportFail::Refused)?;
+        let Connected { client, tls, lost, .. } = config.connect().await?;
+        let described = describe(&client, &request).await;
+        let Described { meta, layout, targets, quick } =
+            described.map_err(|fail| locked(fail, &request.table))?;
+        begin_transaction(&client).await?;
+        let copy = client.prepare(&format!("COPY {STAGE} FROM STDIN")).await?;
+        let rows = Rows {
+            header: matches!(request.format, Format::Csv(_)),
+            seen: request.seen.into_iter().collect(),
+            targets,
+            known: 0,
+            unexpected: Vec::new(),
+            read: 0,
+            problems: Problems::default(),
+        };
+        let sql = insert_sql(&meta, &rows.targets);
+        let token = client.cancel_token();
+        let open = Open { client, copy, reader, rows, layout, quick, next: 0 };
+        Ok(Import {
+            sql,
+            token,
+            tls,
+            lost,
+            cancelled: AtomicBool::new(false),
+            last_used: SyncMutex::new(Instant::now()),
+            stage: Mutex::new(Stage::Open(Box::new(open))),
+        })
+    }
+
+    /// What `finish` will run.
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// Takes the next part of the file. The first one has the number 0.
+    pub async fn part(&self, number: u64, part: &[u8]) -> Result<Progress, ImportFail> {
+        let mut stage = self.stage.lock().await;
+        let mut open = stage.take_at(number)?;
+        self.copy(&mut open, Some(part)).await?;
+        if open.rows.known > 0 && open.rows.header {
+            open.rows.check_names()?;
+        }
+        open.next += 1;
+        let progress = Progress { rows: open.rows.read };
+        *stage = Stage::Open(open);
+        self.touch();
+        Ok(progress)
+    }
+
+    /// Writes the rows to the table. `parts` is how many parts the file has, so that one that got
+    /// lost is noticed. Asking again after the rows were saved gives the same answer.
+    pub async fn finish(&self, parts: u64) -> Result<Outcome, ImportFail> {
+        let mut stage = self.stage.lock().await;
+        match &*stage {
+            Stage::Committed(outcome) => return Ok(outcome.clone()),
+            Stage::Unknown(fail) => return Err(fail.clone().into()),
+            Stage::Open(_) | Stage::Undone => {}
+        }
+        let mut open = stage.take_at(parts)?;
+        self.copy(&mut open, None).await?;
+        let Open { client, mut rows, layout, quick, .. } = *open;
+        // A JSON file without rows has no names, and one with nothing but invalid rows neither.
+        if rows.problems.rows == 0 && (rows.header || rows.read > 0) {
+            rows.check_names()?;
+        }
+        let insert = self.keep_table(&client, &layout).await?;
+        self.check(&client, &mut rows, quick).await?;
+        if rows.problems.rows > 0 {
+            return Err(ImportFail::Invalid(rows.problems));
+        }
+        let inserted = self.step(client.execute(&insert, &[])).await?;
+        let outcome = Outcome { read: rows.read, inserted, unexpected: rows.unexpected() };
+        self.go_on()?;
+        // From here on only the answer of Postgres tells how it ended.
+        *stage = Stage::Unknown(PgFail::new(FailKind::Connection, UNKNOWN));
+        match client.batch_execute("COMMIT").await {
+            Ok(()) => {
+                *stage = Stage::Committed(outcome.clone());
+                self.touch();
+                Ok(outcome)
+            }
+            Err(e) => {
+                let mut fail = self.fail(e);
+                if fail.kind == FailKind::Connection {
+                    fail.message = format!("{UNKNOWN} ({})", fail.message);
+                    *stage = Stage::Unknown(fail.clone());
+                } else {
+                    *stage = Stage::Undone;
+                }
+                Err(fail.into())
+            }
+        }
+    }
+
+    /// Undoes everything. False when the import was already committed, or may have been because
+    /// the connection was lost at that moment.
+    pub async fn cancel(&self) -> bool {
+        // Work that runs sees this before its next statement, and the lock is free only after
+        // that work has ended. So the import is either committed by then, or never will be.
+        self.cancelled.store(true, Ordering::SeqCst);
+        let mut lock = pin!(self.stage.lock());
+        let mut stage = loop {
+            // A request that arrives between two statements has no effect, so repeat it.
+            let ask = async {
+                let _ = self.token.cancel_query(self.tls.clone()).await;
+                tokio::time::sleep(CANCEL_AGAIN).await;
+            };
+            tokio::select! {
+                biased;
+                stage = &mut lock => break stage,
+                () = ask => {}
+            }
+        };
+        // Without its connection the transaction is rolled back.
+        drop(stage.take());
+        matches!(*stage, Stage::Undone)
+    }
+
+    /// Counts the idle time from now. Work does this at its end, before others can see that it has
+    /// ended.
+    pub(super) fn touch(&self) {
+        *self.last_used.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    /// How long nobody has used the import. Zero while something runs.
+    pub(super) fn idle(&self) -> Duration {
+        match self.stage.try_lock() {
+            Ok(_free) => self.last_used.lock().unwrap_or_else(PoisonError::into_inner).elapsed(),
+            Err(_) => Duration::ZERO,
+        }
+    }
+
+    /// Reads the next part, or the end of the file, and sends its rows to Postgres.
+    async fn copy(&self, open: &mut Open, part: Option<&[u8]>) -> Result<(), ImportFail> {
+        let Open { client, copy, reader, rows, .. } = open;
+        let sink = self.step(client.copy_in::<_, Cursor<Vec<u8>>>(&*copy)).await?;
+        let mut sink = pin!(sink);
+        let mut lines = Lines::default();
+        let last = part.is_none().then_some(None);
+        let slices = part.unwrap_or_default().chunks(PIECE).map(Some);
+        for slice in slices.chain(last) {
+            let read = match slice {
+                Some(slice) => reader.push(slice, |names, row| rows.add(names, row, &mut lines)),
+                None => reader.finish(|names, row| rows.add(names, row, &mut lines)),
+            };
+            read.map_err(ImportFail::Broken)?;
+            let Lines { long, mut end } = mem::take(&mut lines);
+            let mut out = Vec::new();
+            for (before, text) in long {
+                out.extend(before);
+                for piece in text.as_bytes().chunks(PIECE) {
+                    escape(piece, &mut out);
+                    if out.len() >= PIECE {
+                        self.step(sink.send(Cursor::new(mem::take(&mut out)))).await?;
+                    }
+                }
+            }
+            out.append(&mut end);
+            if !out.is_empty() {
+                self.step(sink.send(Cursor::new(out))).await?;
+            }
+        }
+        // A CSV file may have names but no rows.
+        rows.learn(reader.columns());
+        self.step(sink.finish()).await?;
+        Ok(())
+    }
+
+    /// Makes sure that the table is still what the import began with, and stays so until the end.
+    /// Returns the statement that writes the rows.
+    async fn keep_table(&self, client: &Client, begun: &Layout) -> Result<Statement, ImportFail> {
+        // This takes the lock of an INSERT. `LOCK TABLE` would refuse a role that may insert into
+        // some columns only.
+        let insert = self.step(client.prepare(&self.sql)).await.map_err(unsuitable)?;
+        let now = self
+            .step(Layout::read(client, begun.table.clone(), begun.types.clone()))
+            .await
+            .map_err(unsuitable)?;
+        match now == *begun {
+            true => Ok(insert),
+            false => Err(ImportFail::Refused(CHANGED.into())),
+        }
+    }
+
+    /// Runs one statement, unless the user has cancelled.
+    async fn step<T>(
+        &self,
+        work: impl Future<Output = Result<T, tokio_postgres::Error>>,
+    ) -> Result<T, ImportFail> {
+        self.go_on()?;
+        work.await.map_err(|e| self.fail(e).into())
+    }
+
+    fn go_on(&self) -> Result<(), ImportFail> {
+        match self.cancelled.load(Ordering::SeqCst) {
+            true => Err(cancelled().into()),
+            false => Ok(()),
+        }
+    }
+
+    /// Describes an error, preferring the reason the connection was lost.
+    fn fail(&self, e: tokio_postgres::Error) -> PgFail {
+        let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(reason) = lost.as_ref().filter(|_| e.is_closed()) {
+            return PgFail { kind: FailKind::Connection, ..reason.clone() };
+        }
+        let mut fail = PgFail::from(e);
+        if fail.is(&SqlState::UNTRANSLATABLE_CHARACTER)
+            && let Some(c) = named_character(&fail.message)
+        {
+            fail.message = format!(
+                "This database cannot store the character \"{}\" (U+{:04X}), so nothing was \
+                 imported. ({})",
+                c.escape_debug(),
+                u32::from(c),
+                fail.message
+            );
+        }
+        match fail.is(&SqlState::QUERY_CANCELED) && self.cancelled.load(Ordering::SeqCst) {
+            true => cancelled(),
+            false => fail,
+        }
+    }
+}
+
+fn cancelled() -> PgFail {
+    PgFail::new(FailKind::Cancelled, "The import was cancelled, and nothing was written.")
+}
+
+/// The character that Postgres describes by its bytes, such as `0xe2 0x82 0xac`. They look the
+/// same in every language of the server.
+fn named_character(message: &str) -> Option<char> {
+    let byte = |word: &str| u8::from_str_radix(word.strip_prefix("0x")?, 16).ok();
+    let bytes: Vec<u8> = message.split_whitespace().filter_map(byte).collect();
+    std::str::from_utf8(&bytes).ok()?.chars().next()
+}
+
+/// Says which table was meant when somebody else keeps it locked.
+fn locked(mut fail: ImportFail, table: &str) -> ImportFail {
+    if let ImportFail::Pg(pg) = &mut fail
+        && pg.is(&SqlState::LOCK_NOT_AVAILABLE)
+    {
+        pg.message = format!(
+            "Another session keeps the table {table} locked, so the import did not begin. Try \
+             again when that session is done. ({})",
+            pg.message
+        );
+    }
+    fail
+}
+
+/// Recognizes the errors of a statement that does not suit the table any more.
+fn unsuitable(fail: ImportFail) -> ImportFail {
+    let ImportFail::Pg(pg) = &fail else { return fail };
+    // The class 42 has the mistakes in a statement, and this one had none when the import began.
+    let mistake = pg.sqlstate.as_deref().is_some_and(|state| state.starts_with("42"));
+    // Rules and policies that go round in circles are not a matter of when.
+    let other = [SqlState::INSUFFICIENT_PRIVILEGE, SqlState::INVALID_OBJECT_DEFINITION];
+    let changed = (mistake && !other.iter().any(|state| pg.is(state)))
+        || pg.is(&SqlState::INVALID_SCHEMA_NAME)
+        // Some views take no rows.
+        || pg.is(&SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE);
+    match changed {
+        true => ImportFail::Refused(format!("{CHANGED} ({})", pg.message)),
+        false => fail,
+    }
+}
+
+/// Refuses what no table can take.
+fn check_choice(request: &Request) -> Result<(), ImportFail> {
+    if request.columns.is_empty() {
+        return Err(ImportFail::Refused("Choose at least one column.".into()));
+    }
+    let (mut from, mut to) = (HashSet::new(), HashSet::new());
+    for column in &request.columns {
+        let twice = |name, of| format!("The column {name} of the {of} was chosen twice.");
+        if !to.insert(&column.to) {
+            return Err(ImportFail::Refused(twice(&column.to, "table")));
+        }
+        if !from.insert(&column.from) {
+            return Err(ImportFail::Refused(twice(&column.from, "file")));
+        }
+    }
+    Ok(())
+}
+
+/// Which table a name means, and the place, type and length or precision of the chosen columns, and
+/// of what the names of their types mean.
+///
+/// Postgres tells all of this about a statement that it has not run. Unlike the catalogs, that is
+/// always the present state, even in a transaction that sees only what was there when it began.
+/// It also needs no right to read the table, and locks it until the transaction ends.
+///
+/// For a domain it is the type behind it. That is enough, because the values are read as that type,
+/// and one that another domain refuses is an error and not a loss.
+#[derive(PartialEq, Eq)]
+struct Layout {
+    /// Asks for the columns.
+    table: String,
+    /// Asks what the names of their types mean. This has to be a statement of its own, because one
+    /// can return 1,664 values, and a table can have 1,600 columns.
+    types: String,
+    found: Vec<Found>,
+    named: Vec<Found>,
+}
+
+/// The table, the place in it, the type, and its length or precision.
+type Found = (Option<u32>, Option<i16>, u32, i32);
+
+impl Layout {
+    async fn read(
+        client: &Client,
+        table: String,
+        types: String,
+    ) -> Result<Layout, tokio_postgres::Error> {
+        let found = Layout::ask(client, &table).await?;
+        let named = Layout::ask(client, &types).await?;
+        Ok(Layout { table, types, found, named })
+    }
+
+    async fn ask(client: &Client, sql: &str) -> Result<Vec<Found>, tokio_postgres::Error> {
+        let statement = match client.prepare(sql).await {
+            Ok(statement) => statement,
+            // The name of a type was not found. The transaction began before that type was made,
+            // so this is not the table of then.
+            Err(e) if e.as_db_error().is_none() && !e.is_closed() && !client.is_closed() => {
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(e),
+        };
+        let columns = statement.columns().iter().map(|column| {
+            let kind = column.type_().oid();
+            (column.table_oid(), column.column_id(), kind, column.type_modifier())
+        });
+        Ok(columns.collect())
+    }
+
+    /// Whether each column has the type that is meant by the name that the `INSERT` uses for it.
+    fn agrees(&self) -> bool {
+        let kind = |&(_, _, kind, modifier): &Found| (kind, modifier);
+        self.found.iter().skip(1).map(kind).eq(self.named.iter().map(kind))
+    }
+}
+
+struct Described {
+    meta: TableMeta,
+    layout: Layout,
+    targets: Vec<Target>,
+    quick: bool,
+}
+
+/// Reads what the import needs to know about the table, in a transaction of its own.
+async fn describe(client: &Client, request: &Request) -> Result<Described, ImportFail> {
+    // Without a search path, Postgres writes the names of types in full.
+    // What is read after the table was locked must be as new as the lock.
+    let settings = "BEGIN READ ONLY ISOLATION LEVEL READ COMMITTED; SET LOCAL search_path = '';
+                    SET LOCAL lock_timeout = '3s'; SET LOCAL statement_timeout = '30s'";
+    client.batch_execute(settings).await?;
+    let meta = catalog::table_meta(client, &request.schema, &request.table).await?;
+    if meta.kind != "table" {
+        let message = format!("Rows cannot be imported into a {}.", meta.kind);
+        return Err(ImportFail::Refused(message));
+    }
+    for column in &request.columns {
+        let found = edit::find(&meta, &column.to).map_err(ImportFail::Refused)?;
+        if !found.writable {
+            let message = format!("Postgres sets the column {} itself.", column.to);
+            return Err(ImportFail::Refused(message));
+        }
+    }
+    // Nobody can change the columns from here to the end of this transaction.
+    let columns: String =
+        request.columns.iter().map(|column| format!(", {}", quote(&column.to))).collect();
+    // A view has no `tableoid`.
+    let table = format!(
+        "SELECT tableoid{columns} FROM {}.{}",
+        quote(&request.schema),
+        quote(&request.table)
+    );
+    if Layout::ask(client, &table).await?.first().and_then(|found| found.0) != Some(meta.oid) {
+        return Err(ImportFail::Refused(CHANGED.into()));
+    }
+    let shapes = shapes(client, meta.oid).await?;
+    // New in Postgres 16.
+    let sql = "SELECT pg_catalog.to_regprocedure('pg_catalog.pg_input_is_valid(text, text)') \
+               IS NOT NULL";
+    let quick = client.query_typed(sql, &[]).await?.first().is_some_and(|row| row.get(0));
+    let typed = !matches!(request.format, Format::Csv(_));
+    let target = |column: &Mapped| {
+        let shape = shapes.iter().find(|shape| shape.column == column.to);
+        let shape = shape.ok_or_else(|| format!("The table has no column {}.", column.to))?;
+        if !shape.allowed {
+            return Err(format!("This role may not insert into the column {}.", column.to));
+        }
+        if let Some(schema) = &shape.closed {
+            return Err(format!(
+                "This role may not use the schema of the type of the column {}, which an import \
+                 needs. Ask for the USAGE privilege on the schema {schema}.",
+                column.to
+            ));
+        }
+        Ok(Target {
+            from: column.from.clone(),
+            to: column.to.clone(),
+            type_name: shape.type_name.clone(),
+            exact_type: format!("{}{}", shape.schema, shape.type_name),
+            // A CSV file holds JSON and arrays as Postgres writes them.
+            json: typed && shape.json.is_some(),
+            list: shape.delimiter.filter(|_| typed),
+            json_type: shape.json.filter(|_| shape.delimiter.is_none()),
+            unlimited: shape.unlimited,
+            is_list: shape.delimiter.is_some(),
+            place: None,
+        })
+    };
+    let targets = request.columns.iter().map(target).collect::<Result<Vec<_>, _>>();
+    let targets = targets.map_err(ImportFail::Refused)?;
+    // The `INSERT` names these types, and a name can be given to another domain.
+    let types: Vec<String> =
+        targets.iter().map(|target| format!("NULL::{}", target.exact_type)).collect();
+    let layout = Layout::read(client, table, format!("SELECT {}", types.join(", "))).await?;
+    if !layout.agrees() {
+        return Err(ImportFail::Refused(CHANGED.into()));
+    }
+    client.batch_execute("COMMIT").await?;
+    Ok(Described { meta, layout, targets, quick })
+}
+
+/// How the values of a column are written.
+struct Shape {
+    column: String,
+    /// The type of the column, with its length or precision.
+    type_name: String,
+    /// What must stand before the name of the type, so that no search path can change it.
+    schema: &'static str,
+    /// Whether this role may insert into the column.
+    allowed: bool,
+    /// The schema of the type, when this role may not use it. An INSERT of a literal works even
+    /// then, but nothing can name the type.
+    closed: Option<String>,
+    /// What stands between two elements, when the type is an array.
+    delimiter: Option<char>,
+    /// `json` or `jsonb`, when that is behind the type or behind that of the elements.
+    json: Option<&'static str>,
+    /// The type that keeps every text, when Postgres can shorten one for this type without an
+    /// error. It drops spaces at the end for `varchar`, and anything for `name` and `"char"`.
+    unlimited: Option<&'static str>,
+}
+
+/// Looks behind domains, for every column of a table.
+///
+/// Without a search path, `format_type` names the schema of every type that is not built in. Of the
+/// others, some are written in words that always mean the built-in one, such as `interval year`.
+/// The rest are plain names.
+async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgres::Error> {
+    let sql = "
+        WITH RECURSIVE step AS (
+            SELECT a.attnum, a.atttypid AS type, false AS list
+            FROM pg_catalog.pg_attribute a
+            WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+            UNION ALL
+            SELECT s.attnum, CASE t.typtype WHEN 'd' THEN t.typbasetype ELSE t.typelem END,
+                   s.list OR t.typtype <> 'd'
+            FROM step s JOIN pg_catalog.pg_type t ON t.oid = s.type
+            WHERE t.typtype = 'd' OR (t.typcategory = 'A' AND t.typelem <> 0 AND NOT s.list)
+        )
+        SELECT a.attname::text, pg_catalog.has_column_privilege($1, a.attnum, 'INSERT'),
+               s.list, t.typdelim::text, t.oid,
+               EXISTS (SELECT FROM pg_catalog.pg_type b
+                       WHERE b.typnamespace = 'pg_catalog'::pg_catalog.regnamespace
+                         AND pg_catalog.quote_ident(b.typname) =
+                             pg_catalog.rtrim(pg_catalog.format_type(a.atttypid, a.atttypmod), '[]')),
+               pg_catalog.format_type(a.atttypid, a.atttypmod),
+               (SELECT n.nspname::text
+                FROM pg_catalog.pg_type o JOIN pg_catalog.pg_namespace n ON n.oid = o.typnamespace
+                WHERE o.oid = a.atttypid AND NOT pg_catalog.has_schema_privilege(n.oid, 'USAGE'))
+        FROM step s
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = $1 AND a.attnum = s.attnum
+        JOIN pg_catalog.pg_type t ON t.oid = s.type
+        WHERE t.typtype <> 'd' AND (s.list OR t.typcategory <> 'A' OR t.typelem = 0)";
+    let rows = client.query_typed(sql, &[(&table, Type::OID)]).await?;
+    let shape = |row: &tokio_postgres::Row| {
+        let (list, oid): (bool, u32) = (row.get(2), row.get(4));
+        let is = |types: &[Type]| types.iter().any(|kind| kind.oid() == oid);
+        let unlimited = if list { "pg_catalog.text[]" } else { "pg_catalog.text" };
+        Shape {
+            column: row.get(0),
+            allowed: row.get(1),
+            delimiter: row.get::<_, &str>(3).chars().next().filter(|_| list),
+            json: match oid {
+                _ if is(&[Type::JSON]) => Some("pg_catalog.json"),
+                _ if is(&[Type::JSONB]) => Some("pg_catalog.jsonb"),
+                _ => None,
+            },
+            unlimited: is(&[Type::VARCHAR, Type::NAME, Type::CHAR]).then_some(unlimited),
+            schema: if row.get(5) { "pg_catalog." } else { "" },
+            type_name: row.get(6),
+            closed: row.get(7),
+        }
+    };
+    Ok(rows.iter().map(shape).collect())
+}
+
+/// Opens the transaction of the import, with its temporary table.
+async fn begin_transaction(client: &Client) -> Result<(), ImportFail> {
+    client.batch_execute("BEGIN").await?;
+    // Rustgres has a limit of its own. The last of these is new in Postgres 17.
+    let limits = "
+        SELECT pg_catalog.set_config(name, '0', true) FROM pg_catalog.pg_settings
+        WHERE name OPERATOR(pg_catalog.=) ANY (ARRAY['statement_timeout',
+            'idle_in_transaction_session_timeout', 'transaction_timeout']::pg_catalog.text[])";
+    client.query_typed(limits, &[]).await?;
+    let right =
+        "SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMPORARY')";
+    let allowed = client.query_typed(right, &[]).await?.first().is_some_and(|row| row.get(0));
+    let create = "CREATE TEMPORARY TABLE rustgres_import
+                      (\"row\" bigint, line bigint, data pg_catalog.json) ON COMMIT DROP";
+    client.batch_execute(create).await.map_err(|e| {
+        let mut fail = PgFail::from(e);
+        if !allowed && fail.is(&SqlState::INSUFFICIENT_PRIVILEGE) {
+            fail.message = "This role may not create temporary tables, which an import needs. Ask \
+                            for the TEMPORARY privilege on the database."
+                .into();
+        }
+        ImportFail::Pg(fail)
+    })
+}
+
+/// A temporary table is read in the order in which it was written, so that generated keys follow
+/// the file.
+fn insert_sql(meta: &TableMeta, targets: &[Target]) -> String {
+    let names: Vec<String> = targets.iter().map(|target| quote(&target.to)).collect();
+    let values: Vec<String> =
+        (1..).zip(targets).map(|(n, target)| target.value(&format!("r.c{n}"))).collect();
+    let columns = (1..).zip(targets).map(|(n, target)| (format!("c{n}"), target.read_as()));
+    format!(
+        "INSERT INTO {} ({})\nSELECT {}\nFROM {STAGE} AS i\nCROSS JOIN LATERAL {}",
+        edit::target(meta),
+        names.join(", "),
+        values.join(", "),
+        record("i.data", "r", columns)
+    )
+}
+
+/// Reads a JSON object as a row with these columns and types.
+fn record<'a>(data: &str, name: &str, columns: impl Iterator<Item = (String, &'a str)>) -> String {
+    let columns: Vec<String> = columns.map(|(column, kind)| format!("{column} {kind}")).collect();
+    format!("pg_catalog.json_to_record({data}) AS {name}({})", columns.join(", "))
+}
+
+/// One chosen column.
+struct Target {
+    from: String,
+    to: String,
+    /// In full, with its length or precision, as people read it.
+    type_name: String,
+    /// The same, for use in a statement.
+    exact_type: String,
+    /// Whether the column, or the elements of its arrays, hold JSON that a text must be made into.
+    json: bool,
+    /// What stands between two elements, when a list becomes an array.
+    list: Option<char>,
+    /// `json` or `jsonb`, when that is behind the type.
+    json_type: Option<&'static str>,
+    /// Whether the type is an array.
+    is_list: bool,
+    /// The type that keeps every text, when Postgres can shorten one for this type.
+    unlimited: Option<&'static str>,
+    /// Which column of the file it is, once that is known.
+    place: Option<usize>,
+}
+
+impl Target {
+    /// The type for `json_to_record`. That would take a text for a JSON string when the type is
+    /// JSON, so such a text is read afterwards.
+    fn read_as(&self) -> &str {
+        if self.json_type.is_some() { "pg_catalog.text" } else { &self.exact_type }
+    }
+
+    /// The value of the column, from what `json_to_record` returned.
+    fn value(&self, read: &str) -> String {
+        match self.json_type {
+            // A superuser can replace the cast from a text, but not the one to a domain.
+            Some(json) => {
+                let value = format!("{json}_in(pg_catalog.textout({read}))");
+                if self.exact_type == json {
+                    value
+                } else {
+                    format!("{value}::{}", self.exact_type)
+                }
+            }
+            None => read.to_owned(),
+        }
+    }
+
+    /// The text that Postgres reads as this value. Fails when it cannot store it.
+    fn text(&self, value: Value) -> Result<Option<String>, String> {
+        Ok(Some(match (value, self.list) {
+            (Value::Null, _) => return Ok(None),
+            (Value::Json(list), Some(delimiter)) if list.starts_with('[') => {
+                let mut out = String::new();
+                self.array(&list, delimiter, 1, &mut out)?;
+                out
+            }
+            (Value::Json(_), Some(_)) => {
+                return Err("A JSON object cannot become an array.".into());
+            }
+            // An array that was written as a text, as Postgres does.
+            (Value::Text(text), Some(_)) => text,
+            (value, _) => self.plain(value),
+        }))
+    }
+
+    fn plain(&self, value: Value) -> String {
+        match value {
+            Value::Text(text) if self.json => serde_json::json!(text).to_string(),
+            Value::Text(text) | Value::Number(text) | Value::Json(text) => text,
+            Value::Bool(value) => value.to_string(),
+            Value::Null => "NULL".to_owned(),
+        }
+    }
+
+    /// Writes a JSON list as an array.
+    fn array(
+        &self,
+        list: &str,
+        delimiter: char,
+        dimension: usize,
+        out: &mut String,
+    ) -> Result<(), String> {
+        if dimension > MAX_DIMENSIONS {
+            return Err(format!("An array of Postgres has at most {MAX_DIMENSIONS} dimensions."));
+        }
+        out.push('{');
+        let start = out.len();
+        each_item(&self.from, list, |item| {
+            if out.len() > start {
+                out.push(delimiter);
+            }
+            match item {
+                Value::Null => out.push_str("NULL"),
+                Value::Number(number) => out.push_str(&number),
+                Value::Json(list) if list.starts_with('[') && !self.json => {
+                    self.array(&list, delimiter, dimension + 1, out)?;
+                }
+                item => {
+                    out.push('"');
+                    for c in self.plain(item).chars() {
+                        if matches!(c, '"' | '\\') {
+                            out.push('\\');
+                        }
+                        out.push(c);
+                    }
+                    out.push('"');
+                }
+            }
+            Ok(())
+        })?;
+        // Postgres would either refuse this or forget the lists around it.
+        if out.len() == start && dimension > 1 {
+            return Err("A list that holds an empty list cannot become an array.".into());
+        }
+        out.push('}');
+        Ok(())
+    }
+}
+
+/// Turns the rows of the file into lines for `COPY`.
+struct Rows {
+    /// In the order of the columns of the temporary table.
+    targets: Vec<Target>,
+    /// Whether all names come before the first row.
+    header: bool,
+    seen: HashSet<String>,
+    /// How many names of the file were looked at.
+    known: usize,
+    /// Which columns nobody has seen, and how many rows have a value for each.
+    unexpected: Vec<(usize, Unexpected)>,
+    read: u64,
+    problems: Problems,
+}
+
+impl Rows {
+    fn add(&mut self, names: &[String], row: Row, lines: &mut Lines) {
+        self.learn(names);
+        let Row { number, line, values } = row;
+        self.read = number;
+        let mut values = match values {
+            Ok(values) => values,
+            Err(message) => return self.problems.add(number, line, None, &message),
+        };
+        let mut texts = Vec::with_capacity(self.targets.len());
+        for (n, target) in (1..).zip(&self.targets) {
+            // Nothing else needs the value.
+            let value = target.place.and_then(|place| values.get_mut(place));
+            let value = value.map_or(Value::Null, |value| mem::replace(value, Value::Null));
+            match target.text(value) {
+                // A name that is left out is NULL.
+                Ok(None) => {}
+                Ok(Some(text)) => texts.push((n, text)),
+                Err(message) => {
+                    return self.problems.add(number, line, Some(&target.from), &message);
+                }
+            }
+        }
+        lines.add(number, line, texts);
+        for (place, unexpected) in &mut self.unexpected {
+            let has_value = values.get(*place).is_some_and(|value| *value != Value::Null);
+            unexpected.rows += u64::from(has_value);
+        }
+    }
+
+    /// Finds out where the chosen columns are. A JSON file can have new names in any row.
+    fn learn(&mut self, names: &[String]) {
+        for (place, name) in names.iter().enumerate().skip(self.known) {
+            if let Some(target) = self.targets.iter_mut().find(|target| target.from == *name) {
+                target.place = Some(place);
+            } else if !self.seen.contains(name) {
+                self.unexpected.push((place, Unexpected { name: name.clone(), rows: 0 }));
+            }
+        }
+        self.known = names.len();
+    }
+
+    fn check_names(&self) -> Result<(), ImportFail> {
+        match self.targets.iter().find(|target| target.place.is_none()) {
+            Some(Target { from, .. }) => {
+                Err(ImportFail::Refused(format!("The file has no column \"{from}\".")))
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn unexpected(self) -> Vec<Unexpected> {
+        self.unexpected.into_iter().map(|(_, unexpected)| unexpected).collect()
+    }
+}
+
+/// Lines for `COPY`, in which long texts are not escaped yet.
+#[derive(Default)]
+struct Lines {
+    /// Each long text, after what comes before it.
+    long: Vec<(Vec<u8>, String)>,
+    end: Vec<u8>,
+}
+
+impl Lines {
+    /// Adds a row, with the number of the column for each text.
+    fn add(&mut self, number: u64, line: u64, texts: Vec<(usize, String)>) {
+        // Writing to memory cannot fail.
+        let _ = write!(self.end, "{number}\t{line}\t{{");
+        let mut comma = "";
+        for (n, text) in texts {
+            let _ = write!(self.end, "{comma}\"c{n}\":\"");
+            match text.len() > LONG {
+                true => self.long.push((mem::take(&mut self.end), text)),
+                false => escape(text.as_bytes(), &mut self.end),
+            }
+            self.end.push(b'"');
+            comma = ",";
+        }
+        self.end.extend(b"}\n");
+    }
+}
+
+/// Writes a text inside a JSON string, and so that `COPY` reads it unchanged. `COPY` takes one of
+/// two backslashes away.
+fn escape(text: &[u8], out: &mut Vec<u8>) {
+    for &byte in text {
+        match byte {
+            b'"' => out.extend(br#"\\""#),
+            b'\\' => out.extend(br"\\\\"),
+            b'\n' => out.extend(br"\\n"),
+            b'\r' => out.extend(br"\\r"),
+            b'\t' => out.extend(br"\\t"),
+            0..=0x1f => {
+                let _ = write!(out, "\\\\u{byte:04x}");
+            }
+            _ => out.push(byte),
+        }
+    }
+}

@@ -1,14 +1,20 @@
 //! The whole HTTP application, called in-process.
 
+use super::TestDb;
 use axum::{
     Router,
     body::Body,
     http::{Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use rustgres::{AppState, config::Config, http::router, store::Store};
+use rustgres::{AppState, config::Config, http::router, pg::imports::Imports, store::Store};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+};
+use tokio_postgres::Client;
 use tower::ServiceExt;
 
 pub const PASSWORD: &str = "open sesame";
@@ -53,12 +59,27 @@ impl Response {
     }
 }
 
+async fn read(response: axum::response::Response) -> Response {
+    let (parts, body) = response.into_parts();
+    let body = body.collect().await.unwrap().to_bytes().to_vec();
+    Response { status: parts.status, headers: parts.headers, body }
+}
+
 impl App {
     pub fn new() -> App {
         App::with(|_| {})
     }
 
     pub fn with(change: impl FnOnce(&mut Config)) -> App {
+        App::build(change, |_| {})
+    }
+
+    /// An app that undoes idle imports sooner than usual.
+    pub fn with_import_limit(idle: Duration) -> App {
+        App::build(|_| {}, |state| state.imports = Arc::new(Imports::new(idle)))
+    }
+
+    fn build(change: impl FnOnce(&mut Config), adjust: impl FnOnce(&mut AppState)) -> App {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config {
             password: PASSWORD.into(),
@@ -70,7 +91,9 @@ impl App {
         };
         change(&mut config);
         let store = Store::open(&config.data_dir, config.key).unwrap();
-        App { router: router(AppState::new(config, store)), cookie: None, _dir: Arc::new(dir) }
+        let mut state = AppState::new(config, store);
+        adjust(&mut state);
+        App { router: router(state), cookie: None, _dir: Arc::new(dir) }
     }
 
     pub fn with_cookie(mut self, set_cookie: &str) -> App {
@@ -117,6 +140,14 @@ impl App {
         self.router.clone().oneshot(request.body(body).unwrap()).await.unwrap()
     }
 
+    /// Sends a part of a file.
+    pub async fn put_bytes(&self, path: &str, part: impl Into<Body>) -> Response {
+        let request = Request::builder().method("PUT").uri(path).header("host", "localhost:8432");
+        let request = request.header("cookie", self.cookie.as_deref().unwrap_or_default());
+        let request = request.body(part.into()).unwrap();
+        read(self.router.clone().oneshot(request).await.unwrap()).await
+    }
+
     pub async fn send(
         &self,
         method: &str,
@@ -124,10 +155,7 @@ impl App {
         body: Option<Value>,
         headers: &[(&str, &str)],
     ) -> Response {
-        let response = self.start(method, path, body, headers).await;
-        let (parts, body) = response.into_parts();
-        let body = body.collect().await.unwrap().to_bytes().to_vec();
-        Response { status: parts.status, headers: parts.headers, body }
+        read(self.start(method, path, body, headers).await).await
     }
 
     pub async fn get(&self, path: &str) -> Response {
@@ -145,4 +173,61 @@ impl App {
     pub async fn delete(&self, path: &str) -> Response {
         self.send("DELETE", path, None, &[]).await
     }
+}
+
+pub fn form(db: &TestDb) -> Value {
+    let c = &db.config;
+    json!({
+        "name": "shop", "host": c.host, "port": c.port, "database": c.database, "user": c.user,
+        "password": c.password, "sslMode": "disable", "caCert": null, "readOnly": false,
+        "color": "green",
+    })
+}
+
+/// A logged-in app with one saved connection, and its id.
+pub async fn connected(db: &TestDb) -> (App, String) {
+    let app = App::new().login().await;
+    let id =
+        app.post("/api/connections", form(db)).await.ok().json()["id"].as_str().unwrap().into();
+    (app, id)
+}
+
+/// Sends a request over a real connection, waits until `started` is true in the database, and
+/// hangs up without reading the reply.
+pub async fn hang_up(app: &App, request: (&str, Value), client: &Client, started: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.router();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (request, body) = (request.0, request.1.to_string());
+    let request = format!(
+        "{request} HTTP/1.1\r\nhost: localhost\r\ncookie: {}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        app.cookie(),
+        body.len()
+    );
+    let mut browser = TcpStream::connect(address).await.unwrap();
+    browser.write_all(request.as_bytes()).await.unwrap();
+    until(client, started).await;
+}
+
+/// Waits until a condition is true in the database.
+pub async fn until(client: &Client, condition: &str) {
+    let sql = format!("SELECT {condition}");
+    for _ in 0..200 {
+        if client.query_one(&sql, &[]).await.unwrap().get(0) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("this did not become true within 10 seconds: {condition}");
+}
+
+/// A condition: a statement that contains `text` is running in another session.
+pub fn running(text: &str) -> String {
+    format!(
+        "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+         AND state = 'active' AND pid <> pg_backend_pid() AND strpos(query, '{text}') > 0)"
+    )
 }

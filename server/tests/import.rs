@@ -1,6 +1,6 @@
 use rustgres::{
     import::{
-        Broken, Csv, Format, MAX_COLUMNS, MAX_ROW, Reader, Row, Value,
+        Broken, Csv, Format, MAX_COLUMNS, MAX_EMPTY, MAX_ROW, Reader, Row, Value,
         csv::guess_delimiter,
         detect::{Detector, Kind},
     },
@@ -29,12 +29,12 @@ fn read_parts<'a>(format: &Format, parts: impl IntoIterator<Item = &'a [u8]>) ->
     let mut rows = Vec::new();
     let mut broken = None;
     for part in parts {
-        broken = reader.push(part, |row| rows.push(row)).err();
+        broken = reader.push(part, |_, row| rows.push(row)).err();
         if broken.is_some() {
             break;
         }
     }
-    match reader.finish(|row| rows.push(row)) {
+    match reader.finish(|_, row| rows.push(row)) {
         Ok(()) => assert_eq!(broken, None, "a broken file ended well"),
         Err(error) => {
             assert!(broken.is_none_or(|earlier| earlier == error));
@@ -46,7 +46,7 @@ fn read_parts<'a>(format: &Format, parts: impl IntoIterator<Item = &'a [u8]>) ->
     (reader.columns().to_vec(), rows, broken)
 }
 
-fn no_rows(row: Row) {
+fn no_rows(_: &[String], row: Row) {
     panic!("an unexpected row: {row:?}");
 }
 
@@ -158,7 +158,7 @@ fn an_open_quote_names_its_line() {
 fn a_row_has_a_limit() {
     let mut reader = Reader::new(&csv()).unwrap();
     let mut rows = Vec::new();
-    reader.push(b"a,b\n1,2\n3,\"", |row| rows.push(row)).unwrap();
+    reader.push(b"a,b\n1,2\n3,\"", |_, row| rows.push(row)).unwrap();
     assert_eq!(rows, [row(1, 2, &[text("1"), text("2")])]);
     let part = "x\n".repeat(32 * 1024);
     let parts = 2 * MAX_ROW / part.len();
@@ -521,7 +521,7 @@ fn json_rows_have_limits() {
     for (format, start) in [(Format::Json, "[{},\n{\"a\":\""), (Format::Jsonl, "{}\n{\"a\":\"")] {
         let mut reader = Reader::new(&format).unwrap();
         let mut rows = Vec::new();
-        reader.push(start.as_bytes(), |row| rows.push(row)).unwrap();
+        reader.push(start.as_bytes(), |_, row| rows.push(row)).unwrap();
         assert_eq!(rows, [row(1, 1, &[])]);
         let parts = 2 * MAX_ROW / part.len();
         let error =
@@ -807,6 +807,22 @@ fn empty_lines_at_the_start_are_rows_in_one_column() {
     assert_eq!((&columns[..], rows), (&["a".to_owned()][..], vec![row(1, 4, &[text("1")])]));
 }
 
+/// They would all become rows at once, which must not fill the memory.
+#[test]
+fn there_is_a_limit_to_empty_lines_at_the_start() {
+    let lines = "\n".repeat(MAX_EMPTY as usize);
+    let mut reader = Reader::new(&without_header()).unwrap();
+    reader.push(lines.as_bytes(), no_rows).unwrap();
+    let mut count = 0;
+    reader.push(b"1\n", |_, _| count += 1).unwrap();
+    assert_eq!(count, MAX_EMPTY + 1);
+    let mut reader = Reader::new(&without_header()).unwrap();
+    reader.push(lines.as_bytes(), no_rows).unwrap();
+    let broken = reader.push(b"\n", no_rows).unwrap_err();
+    assert_eq!(broken.message, "The file starts with more than 1000000 empty lines.");
+    assert_eq!(broken.line, MAX_EMPTY + 1);
+}
+
 #[test]
 fn lines_are_counted_in_objects_of_several_lines() {
     let file = "[\n  {\n    \"a\": 1\r\n  },\n  {\n    \"a\": 2\n  }\n]\n";
@@ -841,10 +857,10 @@ fn json_names_have_a_limit_together() {
     let mut reader = Reader::new(&Format::Jsonl).unwrap();
     let line = |i: usize| format!("{{\"{i}{}\":1}}\n", "n".repeat(300_000));
     for i in 0..3 {
-        reader.push(line(i).as_bytes(), |row| assert!(row.values.is_ok())).unwrap();
+        reader.push(line(i).as_bytes(), |_, row| assert!(row.values.is_ok())).unwrap();
     }
     // Names that are known already take nothing more.
-    reader.push(line(0).as_bytes(), |row| assert!(row.values.is_ok())).unwrap();
+    reader.push(line(0).as_bytes(), |_, row| assert!(row.values.is_ok())).unwrap();
     let broken = reader.push(line(3).as_bytes(), no_rows).unwrap_err();
     assert_eq!(broken.line, 5);
     assert!(broken.message.contains("1 MB"), "{}", broken.message);
