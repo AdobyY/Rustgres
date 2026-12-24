@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
+import { setting } from "./helpers";
 
 const item = (page: Page, name: string | RegExp) =>
   page.getByRole("treeitem", { name, exact: typeof name === "string" });
@@ -188,4 +189,37 @@ test("a slow, older refresh does not replace a newer one", async ({ workspace: p
   await replied;
   await page.waitForTimeout(1000);
   await expect(item(page, "fresh")).toBeVisible();
+});
+
+
+test("table prefix folders are optional, nested, and keep the real table identity", async ({ workspace: page, backend }) => {
+  await backend.sql(`create table auth_group(id int); create table auth_user_roles(id int);
+    create table auth_user_sessions(id int); create table plain(id int);
+    create view auth_view as select 1 id`);
+  await refresh(page);
+  await expect(item(page, "auth_group")).toBeVisible();
+  await setting(page, "General", (dialog) => dialog.getByLabel("Group tables by name").selectOption("first"));
+  const auth = item(page, "auth");
+  await expect(auth).toHaveAttribute("aria-expanded", "false");
+  await expect(item(page, "auth_group")).toHaveCount(0);
+  await auth.click();
+  await expect(item(page, "auth_user_roles")).toContainText("user_roles");
+  await expect(item(page, "plain")).toBeVisible();
+  await setting(page, "General", (dialog) => dialog.getByLabel("Group tables by name").selectOption("all"));
+  await expect(item(page, "user")).toHaveAttribute("aria-expanded", "false");
+  await item(page, "user").click();
+  const table = item(page, "auth_user_roles");
+  await expect(table).toContainText("roles");
+  await expect(table).toHaveAttribute("title", "public.auth_user_roles");
+  await table.click();
+  await expect(page.getByRole("tab", { name: "auth_user_roles" })).toBeVisible();
+  const search = page.waitForResponse((response) => response.url().includes("/catalog/search?"));
+  await page.getByRole("searchbox", { name: "Filter" }).fill("auth_user_sessions");
+  await search;
+  await expect(item(page, /auth_user_sessions/)).toContainText("public");
+  await page.getByRole("searchbox", { name: "Filter" }).press("Escape");
+  await page.reload();
+  await expect(item(page, "auth")).toHaveAttribute("aria-expanded", "false");
+  await setting(page, "General", (dialog) => dialog.getByLabel("Group tables by name").selectOption("none"));
+  await expect(item(page, "auth_user_roles")).toBeVisible();
 });
