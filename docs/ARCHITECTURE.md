@@ -94,8 +94,9 @@ what Postgres said, as received.
   as parameters. Never build SQL from raw input.
 - Never cast an imported value to its column's type. A cast cuts a long text
   short, reads some intervals wrongly, and can be replaced by a user.
-  `json_to_record` uses the input function of the type, as the check does. Only
-  `json`, `jsonb` and the search for cut texts need a cast.
+  `json_to_record` uses the input function of the type, as the check does. For
+  `json` and `jsonb` that function is called by its name. Only the search for cut
+  texts needs a cast.
 - In the statements of an import, give every function, type and operator its
   schema. The role's search path stays in force and may put others first.
 - A saved password goes only to the host and port it was saved for.

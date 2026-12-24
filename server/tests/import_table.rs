@@ -382,7 +382,7 @@ async fn the_shown_sql_is_exact() {
         assert_eq!(
             import.sql(),
             "INSERT INTO \"My \"\"S\".\"Order's\" (\"A\"\"b\", \"select\", \"doc\", \"day\")\n\
-             SELECT r.c1, r.c2, r.c3::pg_catalog.jsonb, r.c4\n\
+             SELECT r.c1, r.c2, pg_catalog.jsonb_in(pg_catalog.textout(r.c3)), r.c4\n\
              FROM pg_temp.rustgres_import AS i\n\
              CROSS JOIN LATERAL pg_catalog.json_to_record(i.data) AS r(c1 character varying(9), \
              c2 \"My \"\"S\".\"Kind\", c3 pg_catalog.text, c4 pg_catalog.date)"
@@ -1070,6 +1070,44 @@ async fn casts_of_a_user_are_not_used() {
             assert_eq!(listed(&problems)[..2], expected);
             import(&db, wanted, good).await.unwrap();
             assert_eq!(texts(&client, "select * from t").await, ["(happy,{happy},{abc},1)"]);
+        }
+    })
+    .await;
+}
+
+/// Only a superuser can replace these casts, because nobody else owns one of the types.
+#[tokio::test]
+async fn casts_to_json_are_not_used_either() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(RAISING).await.unwrap();
+        client
+            .batch_execute(
+                "create domain document as jsonb;
+                 create table expected(a json, b jsonb, c document, d jsonb[]);
+                 insert into expected values ('{\"x\":  1}', '{\"x\": 2}', '[3]', '{4}');
+                 create function other_json(text) returns json language sql
+                     as $$ select json_build_object('changed', true) $$;
+                 create function other_jsonb(text) returns jsonb language sql
+                     as $$ select jsonb_build_object('changed', true) $$;
+                 create cast (text as json) with function other_json(text);
+                 create cast (text as jsonb) with function other_jsonb(text)",
+            )
+            .await
+            .unwrap();
+        let expected = texts(&client, "select * from expected").await;
+        for (extra, last) in SLOW_WAY {
+            let create = "drop table if exists t; create table t(a json, b jsonb, c document,";
+            client.batch_execute(&format!("{create} d jsonb[], n {extra})")).await.unwrap();
+            let wanted = same("csv", "t", &["a", "b", "c", "d", "n"]);
+            let good = "a,b,c,d,n\n\"{\"\"x\"\":  1}\",\"{\"\"x\"\": 2}\",[3],{4},1\n";
+            let file = format!("{good}{{,,,,1\n,{{,,,1\n,,{{,,1\n,,,{{x}},1\n,,,{last}");
+            let problems = invalid(import(&db, wanted.clone(), file.trim_end_matches(',')).await);
+            let found: Vec<_> =
+                problems.first.iter().map(|p| (p.row, p.column.as_deref().unwrap())).collect();
+            assert_eq!(found[..4], [(2, "a"), (3, "b"), (4, "c"), (5, "d")], "{problems:?}");
+            import(&db, wanted, good).await.unwrap();
+            assert_eq!(texts(&client, "select a, b, c, d from t").await, expected);
         }
     })
     .await;

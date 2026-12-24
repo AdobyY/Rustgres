@@ -563,9 +563,9 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
             type_name: shape.type_name.clone(),
             exact_type: format!("{}{}", shape.schema, shape.type_name),
             // A CSV file holds JSON and arrays as Postgres writes them.
-            json: typed && shape.json,
+            json: typed && shape.json.is_some(),
             list: shape.delimiter.filter(|_| typed),
-            json_type: shape.json && shape.delimiter.is_none(),
+            json_type: shape.json.filter(|_| shape.delimiter.is_none()),
             unlimited: shape.unlimited,
             is_list: shape.delimiter.is_some(),
             place: None,
@@ -587,8 +587,8 @@ struct Shape {
     allowed: bool,
     /// What stands between two elements, when the type is an array.
     delimiter: Option<char>,
-    /// Whether the type, or that of the elements, is JSON.
-    json: bool,
+    /// `json` or `jsonb`, when that is behind the type or behind that of the elements.
+    json: Option<&'static str>,
     /// The type that keeps every text, when Postgres can shorten one for this type without an
     /// error. It drops spaces at the end for `varchar`, and anything for `name` and `"char"`.
     unlimited: Option<&'static str>,
@@ -631,7 +631,11 @@ async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgre
             column: row.get(0),
             allowed: row.get(1),
             delimiter: row.get::<_, &str>(3).chars().next().filter(|_| list),
-            json: is(&[Type::JSON, Type::JSONB]),
+            json: match oid {
+                _ if is(&[Type::JSON]) => Some("pg_catalog.json"),
+                _ if is(&[Type::JSONB]) => Some("pg_catalog.jsonb"),
+                _ => None,
+            },
             unlimited: is(&[Type::VARCHAR, Type::NAME, Type::CHAR]).then_some(unlimited),
             schema: if row.get(5) { "pg_catalog." } else { "" },
             type_name: row.get(6),
@@ -696,8 +700,8 @@ struct Target {
     json: bool,
     /// What stands between two elements, when a list becomes an array.
     list: Option<char>,
-    /// Whether the type is `json` or `jsonb`.
-    json_type: bool,
+    /// `json` or `jsonb`, when that is behind the type.
+    json_type: Option<&'static str>,
     /// Whether the type is an array.
     is_list: bool,
     /// The type that keeps every text, when Postgres can shorten one for this type.
@@ -710,14 +714,22 @@ impl Target {
     /// The type for `json_to_record`. That would take a text for a JSON string when the type is
     /// JSON, so such a text is read afterwards.
     fn read_as(&self) -> &str {
-        if self.json_type { "pg_catalog.text" } else { &self.exact_type }
+        if self.json_type.is_some() { "pg_catalog.text" } else { &self.exact_type }
     }
 
     /// The value of the column, from what `json_to_record` returned.
     fn value(&self, read: &str) -> String {
         match self.json_type {
-            true => format!("{read}::{}", self.exact_type),
-            false => read.to_owned(),
+            // A superuser can replace the cast from a text, but not the one to a domain.
+            Some(json) => {
+                let value = format!("{json}_in(pg_catalog.textout({read}))");
+                if self.exact_type == json {
+                    value
+                } else {
+                    format!("{value}::{}", self.exact_type)
+                }
+            }
+            None => read.to_owned(),
         }
     }
 
