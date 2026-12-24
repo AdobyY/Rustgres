@@ -123,6 +123,9 @@ primary key or unique constraint, and either updates the row or leaves it.
 - An invalid row stops the import, unless the user chose to skip such rows. The
   result then lists the first 1,000, with their total.
 - A constraint that fails always stops the import.
+- A database that is not in UTF-8 may have no place for a character. That stops
+  the import while the file is being sent. The message names the character, but
+  not the line, because Postgres only counts the lines of what it was sent.
 - The same key twice in one file is an error, because the result would depend on
   the order.
 - Names in later rows that the preview did not show are not imported. The result

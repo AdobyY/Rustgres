@@ -420,7 +420,18 @@ impl Import {
         if let Some(reason) = lost.as_ref().filter(|_| e.is_closed()) {
             return PgFail { kind: FailKind::Connection, ..reason.clone() };
         }
-        let fail = PgFail::from(e);
+        let mut fail = PgFail::from(e);
+        if fail.is(&SqlState::UNTRANSLATABLE_CHARACTER)
+            && let Some(c) = named_character(&fail.message)
+        {
+            fail.message = format!(
+                "This database cannot store the character \"{}\" (U+{:04X}), so nothing was \
+                 imported. ({})",
+                c.escape_debug(),
+                u32::from(c),
+                fail.message
+            );
+        }
         match fail.is(&SqlState::QUERY_CANCELED) && self.cancelled.load(Ordering::SeqCst) {
             true => cancelled(),
             false => fail,
@@ -430,6 +441,14 @@ impl Import {
 
 fn cancelled() -> PgFail {
     PgFail::new(FailKind::Cancelled, "The import was cancelled, and nothing was written.")
+}
+
+/// The character that Postgres describes by its bytes, such as `0xe2 0x82 0xac`. They look the
+/// same in every language of the server.
+fn named_character(message: &str) -> Option<char> {
+    let byte = |word: &str| u8::from_str_radix(word.strip_prefix("0x")?, 16).ok();
+    let bytes: Vec<u8> = message.split_whitespace().filter_map(byte).collect();
+    std::str::from_utf8(&bytes).ok()?.chars().next()
 }
 
 /// Recognizes the errors of a statement that does not suit the table any more.

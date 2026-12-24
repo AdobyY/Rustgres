@@ -1075,6 +1075,40 @@ async fn casts_of_a_user_are_not_used() {
     .await;
 }
 
+#[tokio::test]
+async fn a_character_that_the_database_cannot_store_is_named() {
+    both(|db| async move {
+        let client = db.client().await;
+        let mut latin = db.clone();
+        latin.config.database += "_latin";
+        let name = latin.config.database.clone();
+        let create = format!(
+            "create database {name} encoding 'LATIN1' lc_collate 'C' lc_ctype 'C' template template0"
+        );
+        client.batch_execute(&create).await.unwrap();
+        let inside = latin.client().await;
+        inside.batch_execute("create table t(a text, d jsonb)").await.unwrap();
+        for (format, file, character) in [
+            ("csv", "a,d\né,\n🦀 €,\n", "\"🦀\" (U+1F980)"),
+            ("jsonl", "{\"a\":\"é\",\"d\":null}\n{\"a\":\"\\u20ac\"}\n", "\"€\" (U+20AC)"),
+            ("csv", "a,d\n\u{200b},\n", "\"\\u{200b}\" (U+200B)"),
+        ] {
+            let result = import(&latin, same(format, "t", &["a", "d"]), file).await;
+            let Err(ImportFail::Pg(fail)) = result else { panic!("{result:?}") };
+            let start = format!("This database cannot store the character {character}, so");
+            assert!(fail.message.starts_with(&start), "{}", fail.message);
+            assert!(fail.message.contains("\"LATIN1\""), "{}", fail.message);
+        }
+        let file = "a,d\né,\"{\"\"ü\"\": 1}\"\n";
+        import(&latin, same("csv", "t", &["a", "d"]), file).await.unwrap();
+        let rows = inside.query("select a, d::text from t", &[]).await.unwrap();
+        let rows: Vec<(&str, &str)> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+        assert_eq!(rows, [("é", "{\"ü\": 1}")]);
+        client.batch_execute(&format!("drop database {name} with (force)")).await.unwrap();
+    })
+    .await;
+}
+
 /// Only a superuser can replace these casts, because nobody else owns one of the types.
 #[tokio::test]
 async fn casts_to_json_are_not_used_either() {
