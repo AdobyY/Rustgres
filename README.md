@@ -131,6 +131,8 @@ names, refresh only that object, and drop it after seeing the exact statement.
   <img alt="The menu of a table in the explorer" src="docs/images/menu-light.png">
 </picture>
 
+Table names can also be grouped into folders within each schema. In Settings → General, choose the first separator or every separator (such as `_`). These are display-only folders; queries and object actions still use the full name.
+
 ### Diagrams
 
 **Open diagram** in a schema's menu draws its tables and foreign keys. Drag
