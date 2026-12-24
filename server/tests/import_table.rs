@@ -1450,6 +1450,43 @@ async fn a_type_that_the_role_may_not_use_works() {
     .await;
 }
 
+/// An INSERT of a literal needs no right to use the schema of a type, but the name of a type does.
+#[tokio::test]
+async fn a_role_without_the_schema_of_a_type_is_told_at_once() {
+    both(|db| async move {
+        let client = db.client().await;
+        let role = format!("r_{}", db.config.database);
+        let setup = format!(
+            "create schema other; create type other.mood as enum ('sad');
+             create domain other.document as jsonb;
+             create table t(a int, m other.mood, l other.mood[], d other.document);
+             create role {role} login password 'test'; grant insert on t to {role}"
+        );
+        client.batch_execute(&setup).await.unwrap();
+        let mut limited = db.clone();
+        limited.config.user = role.clone();
+        let plain = "insert into t(m, l, d) values ('sad', '{sad}', '{}')";
+        limited.client().await.batch_execute(plain).await.unwrap();
+        for column in ["m", "l", "d"] {
+            let message = refused(begin(&limited, same("csv", "t", &["a", column])).await);
+            let expected = format!(
+                "This role may not use the schema of the type of the column {column}, which an \
+                 import needs. Ask for the USAGE privilege on the schema other."
+            );
+            assert_eq!(message, expected);
+        }
+        // The other columns need nothing.
+        assert_eq!(import(&limited, same("csv", "t", &["a"]), "a\n1\n").await.unwrap(), outcome(1));
+        let usage = format!("grant usage on schema other to {role}");
+        client.batch_execute(&usage).await.unwrap();
+        let wanted = same("csv", "t", &["a", "m", "l", "d"]);
+        let file = "a,m,l,d\n1,sad,{sad},{}\n";
+        assert_eq!(import(&limited, wanted, file).await.unwrap(), outcome(1));
+        client.batch_execute(&format!("drop owned by {role}; drop role {role}")).await.unwrap();
+    })
+    .await;
+}
+
 /// A request to stop can arrive when nothing runs yet, or be caught. Then it needs another one.
 #[tokio::test]
 async fn cancel_asks_until_it_is_heard() {

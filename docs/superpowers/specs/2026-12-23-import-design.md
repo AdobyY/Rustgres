@@ -144,8 +144,10 @@ primary key or unique constraint, and either updates the row or leaves it.
   anything but its name and colour.
 - When the connection is lost while Postgres saves the rows, nobody can know how
   it ended. The answer says so, however often one asks.
-- A role without the right to create temporary tables, or to use PL/pgSQL where
-  the check needs it, gets a message that says so.
+- A role without the right to create temporary tables, to use the schema of a
+  column's type, or to use PL/pgSQL where the check needs it, gets a message that
+  says so. An `INSERT` of a literal does not need the right to that schema, but an
+  import has to name the type.
 
 ## Approaches considered
 

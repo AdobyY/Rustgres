@@ -576,6 +576,13 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
         if !shape.allowed {
             return Err(format!("This role may not insert into the column {}.", column.to));
         }
+        if let Some(schema) = &shape.closed {
+            return Err(format!(
+                "This role may not use the schema of the type of the column {}, which an import \
+                 needs. Ask for the USAGE privilege on the schema {schema}.",
+                column.to
+            ));
+        }
         Ok(Target {
             from: column.from.clone(),
             to: column.to.clone(),
@@ -604,6 +611,9 @@ struct Shape {
     schema: &'static str,
     /// Whether this role may insert into the column.
     allowed: bool,
+    /// The schema of the type, when this role may not use it. An INSERT of a literal works even
+    /// then, but nothing can name the type.
+    closed: Option<String>,
     /// What stands between two elements, when the type is an array.
     delimiter: Option<char>,
     /// `json` or `jsonb`, when that is behind the type or behind that of the elements.
@@ -636,7 +646,10 @@ async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgre
                        WHERE b.typnamespace = 'pg_catalog'::pg_catalog.regnamespace
                          AND pg_catalog.quote_ident(b.typname) =
                              pg_catalog.rtrim(pg_catalog.format_type(a.atttypid, a.atttypmod), '[]')),
-               pg_catalog.format_type(a.atttypid, a.atttypmod)
+               pg_catalog.format_type(a.atttypid, a.atttypmod),
+               (SELECT n.nspname::text
+                FROM pg_catalog.pg_type o JOIN pg_catalog.pg_namespace n ON n.oid = o.typnamespace
+                WHERE o.oid = a.atttypid AND NOT pg_catalog.has_schema_privilege(n.oid, 'USAGE'))
         FROM step s
         JOIN pg_catalog.pg_attribute a ON a.attrelid = $1 AND a.attnum = s.attnum
         JOIN pg_catalog.pg_type t ON t.oid = s.type
@@ -658,6 +671,7 @@ async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgre
             unlimited: is(&[Type::VARCHAR, Type::NAME, Type::CHAR]).then_some(unlimited),
             schema: if row.get(5) { "pg_catalog." } else { "" },
             type_name: row.get(6),
+            closed: row.get(7),
         }
     };
     Ok(rows.iter().map(shape).collect())
