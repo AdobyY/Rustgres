@@ -1,3 +1,4 @@
+use super::tabs::to_the_end;
 use crate::{
     AppState,
     error::ApiError,
@@ -197,6 +198,7 @@ async fn resolve_exists(app: &AppState, id: &str) -> Result<()> {
 pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Result<StatusCode> {
     refuse_env(&id)?;
     app.catalogs.close(&id);
+    let connection = id.clone();
     let tabs = app
         .with_store(move |store| {
             let tabs = store.list_tabs()?.into_iter().filter(|tab| tab.connection_id == id);
@@ -208,6 +210,8 @@ pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Resu
     for tab in tabs {
         app.sessions.close(&tab).await;
     }
+    let imports = app.imports.clone();
+    to_the_end(async move { imports.close(&connection).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -8,6 +8,7 @@ use common::{
 use rustgres::pg::{
     event::PgFail,
     import::{Import, ImportFail, Outcome, Problem, Problems, Progress, Request, Unexpected},
+    imports::{Entry, Imports},
 };
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -38,7 +39,7 @@ async fn begin(db: &TestDb, request: Value) -> Result<Import, ImportFail> {
 async fn import(db: &TestDb, request: Value, file: &str) -> Result<Outcome, ImportFail> {
     let import = begin(db, request).await?;
     import.part(0, file.as_bytes()).await?;
-    import.finish().await
+    import.finish(1).await
 }
 
 /// Why something was refused.
@@ -81,11 +82,11 @@ async fn a_csv_file_is_appended() {
             assert_eq!(progress, Progress { rows });
         }
         assert_eq!(texts(&client, "select * from t").await, ["(1,old)"]);
-        assert_eq!(import.finish().await.unwrap(), outcome(3));
+        assert_eq!(import.finish(3).await.unwrap(), outcome(3));
         let rows = texts(&client, "select * from t order by id").await;
         assert_eq!(rows, ["(1,old)", "(2,one)", "(3,two)", "(4,three)"]);
         // Asking again tells the same, and adds nothing.
-        assert_eq!(import.finish().await.unwrap(), outcome(3));
+        assert_eq!(import.finish(3).await.unwrap(), outcome(3));
         assert!(matches!(import.part(3, b"5,x\n").await, Err(ImportFail::Ended)));
         assert_eq!(texts(&client, "select count(*) from t").await, ["(4)"]);
     })
@@ -293,7 +294,7 @@ async fn columns_that_are_left_out_get_their_default() {
         for (number, part) in (1..).zip(lines.chunks(100)) {
             import.part(number, part.concat().as_bytes()).await.unwrap();
         }
-        assert_eq!(import.finish().await.unwrap(), outcome(2000));
+        assert_eq!(import.finish(21).await.unwrap(), outcome(2000));
         let sql = "select count(*) from t where id = n and made = '2026-01-01' and length(pad) = n * 7919 % 3000";
         assert_eq!(texts(&client, sql).await, ["(2000)"]);
     })
@@ -311,7 +312,7 @@ async fn unexpected_names_are_reported() {
         import.part(0, b"{\"a\":1,\"left out\":1}\n{\"a\":2,\"new\":1}\n").await.unwrap();
         import.part(1, b"{\"new\":null,\"a\":3}\n{\"late\":[],\"new\":\"\"}\n").await.unwrap();
         let unexpected = |name: &str, rows| Unexpected { name: name.into(), rows };
-        let outcome = import.finish().await.unwrap();
+        let outcome = import.finish(2).await.unwrap();
         assert_eq!(outcome.unexpected, [unexpected("new", 2), unexpected("late", 1)]);
         assert_eq!((outcome.read, outcome.inserted), (4, 4));
         assert_eq!(texts(&client, "select * from t").await, ["(1)", "(2)", "(3)", "()"]);
@@ -326,23 +327,26 @@ async fn the_shown_sql_is_exact() {
         client
             .batch_execute(
                 "create schema \"My \"\"S\"; create type \"My \"\"S\".\"Kind\" as enum ('a');
-                 create table \"My \"\"S\".\"Order's\"(\"select\" \"My \"\"S\".\"Kind\", \"A\"\"b\" varchar(9))",
+                 create table \"My \"\"S\".\"Order's\"(\"select\" \"My \"\"S\".\"Kind\", \"A\"\"b\" varchar(9),
+                                                        doc jsonb, day date)",
             )
             .await
             .unwrap();
-        let mut wanted = request("csv", "Order's", &[("x", "A\"b"), ("y", "select")]);
+        let mut wanted = request("csv", "Order's", &[("x", "A\"b"), ("y", "select"), ("z", "doc"), ("d", "day")]);
         wanted["schema"] = json!("My \"S");
         let import = begin(&db, wanted).await.unwrap();
         assert_eq!(
             import.sql(),
-            "INSERT INTO \"My \"\"S\".\"Order's\" (\"A\"\"b\", \"select\")\n\
-             SELECT c1::character varying(9), c2::\"My \"\"S\".\"Kind\"\n\
-             FROM pg_temp.rustgres_import"
+            "INSERT INTO \"My \"\"S\".\"Order's\" (\"A\"\"b\", \"select\", \"doc\", \"day\")\n\
+             SELECT r.c1, r.c2, r.c3::pg_catalog.jsonb, r.c4\n\
+             FROM pg_temp.rustgres_import AS i\n\
+             CROSS JOIN LATERAL pg_catalog.json_to_record(i.data) AS r(c1 character varying(9), \
+             c2 \"My \"\"S\".\"Kind\", c3 pg_catalog.text, c4 pg_catalog.date)"
         );
-        import.part(0, b"y,x\na,b\n").await.unwrap();
-        import.finish().await.unwrap();
+        import.part(0, b"y,x,z,d\na,b,{},2026-01-02\n").await.unwrap();
+        import.finish(1).await.unwrap();
         let rows = texts(&client, "select * from \"My \"\"S\".\"Order's\"").await;
-        assert_eq!(rows, ["(a,b)"]);
+        assert_eq!(rows, ["(a,b,{},2026-01-02)"]);
     })
     .await;
 }
@@ -430,7 +434,7 @@ async fn time_limits_of_the_server_do_not_end_an_import() {
         let import = begin(&db, same("csv", "t", &["a"])).await.unwrap();
         tokio::time::sleep(Duration::from_millis(600)).await;
         import.part(0, b"a\n1\n").await.unwrap();
-        assert_eq!(import.finish().await.unwrap(), outcome(1));
+        assert_eq!(import.finish(1).await.unwrap(), outcome(1));
     })
     .await;
 }
@@ -457,10 +461,10 @@ async fn a_missing_file_column_is_an_error() {
         // The first line of a CSV file already tells.
         let csv = begin(&db, same("csv", "t", &["a", "b"])).await.unwrap();
         assert_eq!(refused(csv.part(0, b"a,c\n1,2\n").await), message);
-        assert!(matches!(csv.finish().await, Err(ImportFail::Ended)));
+        assert!(matches!(csv.finish(1).await, Err(ImportFail::Ended)));
         let json = begin(&db, same("json", "t", &["a", "b"])).await.unwrap();
         json.part(0, b"[{\"a\":1}]").await.unwrap();
-        assert_eq!(refused(json.finish().await), message);
+        assert_eq!(refused(json.finish(1).await), message);
         assert_eq!(texts(&client, "select * from t").await, Vec::<String>::new());
     })
     .await;
@@ -518,7 +522,7 @@ async fn invalid_values_are_listed_and_nothing_is_written() {
         let (start, end) = file.split_at(60);
         import.part(0, start.as_bytes()).await.unwrap();
         assert_eq!(import.part(1, end.as_bytes()).await.unwrap().rows, 5);
-        let problems = invalid(import.finish().await);
+        let problems = invalid(import.finish(2).await);
         assert_eq!(problems.rows, 3);
         let expected = [
             (2, 4, "n", "invalid input syntax for type integer: \"x\""),
@@ -528,7 +532,7 @@ async fn invalid_values_are_listed_and_nothing_is_written() {
             (5, 7, "n", "value \"99999999999\" is out of range for type integer"),
         ];
         assert_eq!(listed(&problems), expected);
-        assert!(matches!(import.finish().await, Err(ImportFail::Ended)));
+        assert!(matches!(import.finish(2).await, Err(ImportFail::Ended)));
         assert!(matches!(import.part(2, b"").await, Err(ImportFail::Ended)));
         assert_eq!(texts(&client, "select \"N\" from t").await, ["(1)"]);
     })
@@ -542,6 +546,7 @@ async fn long_texts_are_not_cut() {
         client.batch_execute(RAISING).await.unwrap();
         let too_long = "value too long for type character varying(3)";
         let long_name = "n".repeat(64);
+        let long_names = format!("{{a,{long_name}}}");
         let cases = [
             ("varchar(3)", "abc", "abcd", too_long),
             ("char(3)", "abc", "abcd", "value too long for type character(3)"),
@@ -554,20 +559,38 @@ async fn long_texts_are_not_cut() {
             ("short", "ab ", "abc ", "value too long for type public.short"),
             ("name", &long_name[1..], &long_name, "value too long for type name"),
             ("\"char\"", "a", "ab", "value too long for type \"char\""),
+            // Also inside arrays.
+            (
+                "varchar(3)[]",
+                "{\"ab \",NULL}",
+                "{abc,\"abc \"}",
+                "value too long for type character varying(3)[]",
+            ),
+            ("short[]", "{\"ab \"}", "{\"abc \"}", "value too long for type public.short[]"),
+            ("shorts", "{\"ab \"}", "{\"abc \"}", "value too long for type public.shorts"),
+            ("name[]", "[0:0]={a}", &long_names, "value too long for type name[]"),
+            ("\"char\"[]", "{a,\" \"}", "{a,ab}", "value too long for type \"char\"[]"),
         ];
-        client.batch_execute("create domain short as varchar(3)").await.unwrap();
+        let domains = "create domain short as varchar(3); create domain shorts as varchar(3)[]";
+        client.batch_execute(domains).await.unwrap();
+        let quoted = |value: &str| value.replace('"', "\"\"");
         for (kind, fits, long, message) in cases {
             // The value 13 makes Postgres 19 check the slow way too.
             for (extra, last) in SLOW_WAY {
                 let create = format!("drop table if exists t; create table t(v {kind}, n {extra})");
                 client.batch_execute(&create).await.unwrap();
                 let columns = ["v", "n"];
-                let file = format!("v,n\n\"{fits}\",1\n\"{long}\",2\n,3\n\"{fits}\",\n{last}");
+                let file = format!(
+                    "v,n\n\"{}\",1\n\"{}\",2\n,3\n\"{}\",\n{last}",
+                    quoted(fits),
+                    quoted(long),
+                    quoted(fits)
+                );
                 let problems = invalid(import(&db, same("csv", "t", &columns), &file).await);
                 let mut expected = vec![(2, 3, "v", message)];
                 expected.extend((!last.is_empty()).then_some((5, 6, "n", "unlucky")));
                 assert_eq!(listed(&problems), expected, "{kind} {long}");
-                let file = format!("v,n\n\"{fits}\",1\n");
+                let file = format!("v,n\n\"{}\",1\n", quoted(fits));
                 import(&db, same("csv", "t", &columns), &file).await.unwrap();
                 let found = client.query("select v::text from t", &[]).await.unwrap();
                 assert_eq!(found[0].get::<_, &str>(0), fits, "{kind}");
@@ -686,7 +709,6 @@ async fn types_that_raise_errors_are_checked_the_slow_way() {
     .await;
 }
 
-/// A variable of a composite type cannot be given a text, so these are checked in another way.
 #[tokio::test]
 async fn composites_are_checked() {
     both(|db| async move {
@@ -830,10 +852,10 @@ async fn work_that_is_dropped_halfway_ends_the_import() {
         finish.part(0, b"a\n1\n2\n").await.unwrap();
         let writing = running("INSERT INTO");
         tokio::select! {
-            _ = finish.finish() => panic!("it was too quick"),
+            _ = finish.finish(1) => panic!("it was too quick"),
             () = until(&client, &writing) => {}
         }
-        assert!(matches!(finish.finish().await, Err(ImportFail::Ended)));
+        assert!(matches!(finish.finish(1).await, Err(ImportFail::Ended)));
         assert!(part.cancel().await && finish.cancel().await);
         until(&client, NO_CONNECTION).await;
         assert_eq!(texts(&client, "select count(*) from t").await, ["(0)"]);
@@ -861,12 +883,12 @@ async fn cancel_says_what_happened_at_any_moment() {
             import.part(0, file.as_bytes()).await.unwrap();
             if round == 0 {
                 let started = Instant::now();
-                import.finish().await.unwrap();
+                import.finish(1).await.unwrap();
                 usual = started.elapsed();
                 client.batch_execute("truncate t").await.unwrap();
                 continue;
             }
-            let (finished, cancelled) = tokio::join!(import.finish(), async {
+            let (finished, cancelled) = tokio::join!(import.finish(1), async {
                 tokio::time::sleep(usual * 3 * (round - 1) / 30).await;
                 import.cancel().await
             });
@@ -898,7 +920,7 @@ async fn a_connection_lost_while_saving_is_not_called_undone() {
             .unwrap();
         let import = begin(&db, same("csv", "t", &["a"])).await.unwrap();
         import.part(0, b"a\n1\n").await.unwrap();
-        let (finished, ()) = tokio::join!(import.finish(), async {
+        let (finished, ()) = tokio::join!(import.finish(1), async {
             until(&client, &running("COMMIT")).await;
             let end = "select pg_terminate_backend(pid) from pg_stat_activity
                        where datname = current_database() and application_name = 'Rustgres'";
@@ -909,7 +931,10 @@ async fn a_connection_lost_while_saving_is_not_called_undone() {
                      in the table or not.";
         assert!(fail.message.starts_with(start), "{}", fail.message);
         assert!(!import.cancel().await);
-        assert!(matches!(import.finish().await, Err(ImportFail::Ended)));
+        // Asking again must not sound more certain.
+        let Err(ImportFail::Pg(again)) = import.finish(1).await else { panic!("no answer") };
+        assert_eq!((again.kind, &again.message), (fail.kind, &fail.message));
+        assert!(!import.cancel().await);
 
         // Before that moment it is certain that nothing was written.
         let import = begin(&db, same("csv", "t", &["a"])).await.unwrap();
@@ -922,6 +947,444 @@ async fn a_connection_lost_while_saving_is_not_called_undone() {
             .unwrap();
         assert!(matches!(import.part(0, b"a\n1\n").await, Err(ImportFail::Pg(_))));
         assert!(import.cancel().await);
+    })
+    .await;
+}
+
+/// An explicit cast to such a type takes the wrong part of the text, or nothing.
+#[tokio::test]
+async fn intervals_with_fields_are_read_as_postgres_reads_them() {
+    both(|db| async move {
+        let client = db.client().await;
+        let columns = [
+            ("years", "interval year", "5"),
+            ("months", "interval month", "7"),
+            ("days", "interval day", "3"),
+            ("hours", "interval hour", "8"),
+            ("ages", "age", "9"),
+            ("minutes", "interval minute to second", "\"1:30\""),
+            ("mixed", "interval day to hour", "\"2 5\""),
+            ("exact", "interval second(1)", "\"1.25\""),
+            ("ranges", "interval year[]", "\"{5,6}\""),
+        ];
+        let definitions = columns.map(|(name, kind, _)| format!("{name} {kind}")).join(", ");
+        let literals = columns.map(|(.., v)| format!("'{}'", v.replace('"', ""))).join(", ");
+        // A literal does not give the fields to the elements, though `COPY` does.
+        let literals = literals.replace("{5,6}", "{5 years,6 years}");
+        client
+            .batch_execute(&format!(
+                "{RAISING}; create domain age as interval year;
+                 create table t({definitions}, n lucky); create table expected({definitions});
+                 insert into expected values ({literals})"
+            ))
+            .await
+            .unwrap();
+        let names = columns.map(|(name, ..)| name);
+        let csv = format!("{}\n{}\n", names.join(","), columns.map(|(.., v)| v).join(","));
+        // Those without quotes are numbers here.
+        let members = columns.map(|(name, _, value)| format!("\"{name}\":{value}")).join(",");
+        let expected = texts(&client, "select * from expected").await;
+        assert!(expected[0].starts_with("(\"5 years\",\"7 mons\",\"3 days\",08:00:00,"));
+        for (format, file) in [("csv", csv), ("jsonl", format!("{{{members}}}"))] {
+            import(&db, same(format, "t", &names), &file).await.unwrap();
+            let sql = format!("select {} from t", names.join(", "));
+            assert_eq!(texts(&client, &sql).await, expected, "{format}");
+            client.batch_execute("truncate t").await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn casts_of_a_user_are_not_used() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(RAISING).await.unwrap();
+        client
+            .batch_execute(
+                "create type mood as enum ('sad', 'happy');
+                 create function always_sad(text) returns mood language sql
+                     as $$ select 'sad'::mood $$;
+                 create cast (text as mood) with function always_sad(text);
+                 create domain short as varchar(3);
+                 create function always_same(text) returns short[] language sql
+                     as $$ select '{same}'::text[]::short[] $$;
+                 create cast (text as short[]) with function always_same(text)",
+            )
+            .await
+            .unwrap();
+        for (extra, last) in SLOW_WAY {
+            let create = "drop table if exists t; create table t(a mood, b mood[], c short[], n";
+            client.batch_execute(&format!("{create} {extra})")).await.unwrap();
+            let wanted = same("csv", "t", &["a", "b", "c", "n"]);
+            let good = "a,b,c,n\nhappy,{happy},{abc},1\n";
+            let file = format!("{good}angry,,,1\n,\"{{sad,angry}}\",,1\n,,{last}");
+            let file = file.trim_end_matches(",");
+            let problems = invalid(import(&db, wanted.clone(), file).await);
+            let message = "invalid input value for enum mood: \"angry\"";
+            let expected = [(2, 3, "a", message), (3, 4, "b", message)];
+            assert_eq!(listed(&problems)[..2], expected);
+            import(&db, wanted, good).await.unwrap();
+            assert_eq!(texts(&client, "select * from t").await, ["(happy,{happy},{abc},1)"]);
+        }
+    })
+    .await;
+}
+
+/// The table can hold these rows, so the way there must not have a lower limit.
+#[tokio::test]
+async fn rows_can_be_as_wide_as_a_table() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(RAISING).await.unwrap();
+        // The type of the last column makes Postgres 19 check the slow way when 13 is in it.
+        for (count, value) in [(1600, "1234567890"), (800, "1234567890")] {
+            let names: Vec<String> = (1..=count).map(|n| format!("x{n}")).collect();
+            let definitions = names.join(" int, ");
+            let create = format!("drop table if exists t; create table t({definitions} lucky)");
+            client.batch_execute(&create).await.unwrap();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let row = |last: &str| {
+                let values = vec![value; count - 1].join(",");
+                format!("{values},{last}\n")
+            };
+            let head = format!("{}\n", names.join(","));
+            let wanted = same("csv", "t", &names);
+            for (last, message) in
+                [("x", "invalid input syntax for type integer: \"x\""), ("13", "unlucky")]
+            {
+                let file = format!("{head}{}{}", row("1"), row(last));
+                let problems = invalid(import(&db, wanted.clone(), &file).await);
+                assert_eq!(listed(&problems), [(2, 3, names[count - 1], message)], "{count}");
+            }
+            let file = format!("{head}{}", row("1"));
+            assert_eq!(import(&db, wanted, &file).await.unwrap(), outcome(1));
+            let sql = format!("select x1, x{}, x{count} from t", count - 1);
+            assert_eq!(texts(&client, &sql).await, [format!("({value},{value},1)")]);
+        }
+    })
+    .await;
+}
+
+/// A database can put a schema before `pg_catalog`, with other things under the same names.
+#[tokio::test]
+async fn a_search_path_does_not_change_the_meaning() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(RAISING).await.unwrap();
+        let columns = [
+            ("bool", "t"),
+            ("bytea", r"\x00ff"),
+            ("\"char\"", "x"),
+            ("name", "a name"),
+            ("int8", "8"),
+            ("int2", "2"),
+            ("int4", "4"),
+            ("text", "a text"),
+            ("oid", "5"),
+            ("json", r#"{"a": 1}"#),
+            ("jsonb", r#"{"a": 1}"#),
+            ("jsonpath", "$.\"a\""),
+            ("xml", "<a/>"),
+            ("point", "(1,2)"),
+            ("box", "(3,3),(1,1)"),
+            ("float4", "1.5"),
+            ("float8", "2.5"),
+            ("money", "$1.00"),
+            ("macaddr", "08:00:2b:01:02:03"),
+            ("inet", "10.0.0.1"),
+            ("cidr", "10.0.0.0/8"),
+            ("bpchar", "ab"),
+            ("bpchar(3)", "ab "),
+            ("varchar", "abcd"),
+            ("varchar(3)", "abc"),
+            ("date", "2026-01-02"),
+            ("time", "01:02:03"),
+            ("timestamp", "2026-01-02 03:04:05"),
+            ("timestamptz", "2026-01-02 03:04:05+00"),
+            ("interval", "1 day"),
+            ("timetz(0)", "01:02:03+00"),
+            ("bit(3)", "101"),
+            ("\"bit\"", "10"),
+            ("varbit", "1011"),
+            ("numeric", "1.5"),
+            ("numeric(4,1)", "1.5"),
+            ("uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+            ("tsvector", "'a' 'b'"),
+            ("tsquery", "'a' & 'b'"),
+            ("int4range", "[1,5)"),
+            ("datemultirange", "{[2026-01-01,2026-01-02)}"),
+            ("regclass", "pg_type"),
+            ("pg_lsn", "0/1"),
+            ("int2vector", "1 2"),
+            ("date[]", "{2026-01-02}"),
+            ("name[]", "{a}"),
+            ("text[]", "{a}"),
+            ("json[]", "{1}"),
+            ("varchar(3)[]", "{abc}"),
+        ];
+        let names: Vec<String> = (0..columns.len()).map(|n| format!("x{n}")).collect();
+        let define = |(name, (kind, _)): (&String, &(&str, &str))| format!("{name} {kind}");
+        let definitions = names.iter().zip(&columns).map(define).collect::<Vec<_>>().join(", ");
+        let literals = columns.map(|(_, v)| format!("'{}'", v.replace('\'', "''"))).join(", ");
+        client
+            .batch_execute(&format!(
+                "create table t({definitions}, n lucky); create table expected({definitions});
+                 insert into expected values ({literals});
+                 create schema app;
+                 do $$ declare name text; begin
+                     for name in select typname from pg_type
+                         where typnamespace = 'pg_catalog'::regnamespace and typname !~ '^_'
+                     loop
+                         execute format('create domain app.%I as text check (false)', name);
+                     end loop;
+                 end $$;
+                 create function app.no(text, text) returns bool language sql immutable
+                     as 'select false';
+                 create operator app.<> (leftarg = text, rightarg = text, function = app.no);
+                 create operator app.= (leftarg = text, rightarg = text, function = app.no);
+                 create function app.left(text, int) returns text language sql as 'select null';
+                 create function app.json_to_record(json) returns record language sql
+                     as 'select 1';
+                 create collation app.\"C\" (provider = icu, deterministic = false,
+                     locale = 'und-u-ka-shifted-ks-level1');
+                 alter database {} set search_path = app, public, pg_catalog",
+                db.config.database
+            ))
+            .await
+            .unwrap();
+        let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let quoted = |value: &str| format!("\"{}\"", value.replace('"', "\"\""));
+        let good = columns.map(|(_, value)| quoted(value)).join(",");
+        let chosen = names.join(", ");
+        names.push("n");
+        let head = names.join(",");
+        // Each value is wrong for its column, or would be cut.
+        let bad = |kind: &str| match kind {
+            "bytea" => "\\x0",
+            "json" | "jsonb" | "jsonpath" => "{",
+            "json[]" => "{\"{\"}",
+            "xml" => "<a>",
+            "name[]" | "\"char\"" | "varchar(3)[]" | "varchar(3)" | "name" => "",
+            "bpchar" | "varchar" | "text" => "",
+            "bpchar(3)" => "abcd",
+            "regclass" => "no_table",
+            "tsvector" | "tsquery" => "'",
+            _ => "?",
+        };
+        let bad: Vec<&str> = columns.iter().map(|(kind, _)| bad(kind)).collect();
+        let cut = format!("abc{}", " ".repeat(70));
+        for (last, extra) in [("1", 0), ("13", 1)] {
+            let long = columns.map(|(kind, _)| match kind {
+                "varchar(3)" | "\"char\"" | "name" => cut.clone(),
+                "name[]" | "varchar(3)[]" => format!("{{\"{cut}\"}}"),
+                _ => String::new(),
+            });
+            let optional = |v: &str| if v.is_empty() { String::new() } else { quoted(v) };
+            let wrong = bad.iter().map(|v| optional(v)).collect::<Vec<_>>().join(",");
+            let long = long.map(|v| optional(&v)).join(",");
+            let file = format!("{head}\n{good},1\n{wrong},1\n{long},{last}\n");
+            let problems = invalid(import(&db, same("csv", "t", &names), &file).await);
+            let found = |row| problems.first.iter().filter(move |p| p.row == row).count();
+            let expected = bad.iter().filter(|value| !value.is_empty()).count();
+            assert_eq!((found(1), found(2), found(3)), (0, expected, 5 + extra), "{problems:?}");
+        }
+        let file = format!("{head}\n{good},1\n");
+        import(&db, same("csv", "t", &names), &file).await.unwrap();
+        let expected = texts(&client, "select * from expected").await;
+        assert_eq!(texts(&client, &format!("select {chosen} from t")).await, expected);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_list_must_have_the_shape_of_an_array() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int[], b jsonb[])").await.unwrap();
+        let deep = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        let object = "A JSON object cannot become an array.";
+        let empty = "A list that holds an empty list cannot become an array.";
+        let dimensions = "An array of Postgres has at most 6 dimensions.";
+        let (seven, thousands) = (deep(7), deep(100_000));
+        let cases = [
+            ("a", "{}", object),
+            ("a", "{\"b\":1}", object),
+            ("b", "{}", object),
+            ("a", "[[],[]]", empty),
+            ("a", "[[]]", empty),
+            ("a", "[[[]]]", empty),
+            ("a", &seven, dimensions),
+            ("a", &thousands, dimensions),
+        ];
+        let rows = cases.iter().map(|(column, value, _)| format!("{{\"{column}\":{value}}}\n"));
+        let file = format!("{{\"a\":null,\"b\":null}}\n{}", rows.collect::<String>());
+        let problems = invalid(import(&db, same("jsonl", "t", &["a", "b"]), &file).await);
+        let expected = (2..).zip(&cases).map(|(row, (column, _, why))| (row, row, *column, *why));
+        assert_eq!(listed(&problems), expected.collect::<Vec<_>>());
+
+        let file = format!("{{\"a\":{},\"b\":[[],{{}}]}}\n{{\"a\":[]}}", deep(6));
+        import(&db, same("jsonl", "t", &["a", "b"]), &file).await.unwrap();
+        let expected = ["({{{{{{1}}}}}},\"{[],\"\"{}\"\"}\")", "({},)"];
+        assert_eq!(texts(&client, "select * from t").await, expected);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_json_file_without_rows_adds_nothing() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int)").await.unwrap();
+        for (format, file) in [("json", "[]"), ("json", " [ ]\n"), ("jsonl", ""), ("jsonl", "\n")] {
+            let result = import(&db, same(format, "t", &["a"]), file).await;
+            assert_eq!(result.unwrap(), outcome(0), "{format} {file:?}");
+        }
+        for (format, file) in [("json", "[{}]"), ("jsonl", "{}"), ("csv", "")] {
+            let result = import(&db, same(format, "t", &["a"]), file).await;
+            assert_eq!(refused(result), "The file has no column \"a\".", "{format} {file:?}");
+        }
+    })
+    .await;
+}
+
+/// A name is repeated for each problem, and can be as long as a row.
+#[tokio::test]
+async fn long_names_are_shortened_in_problems() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int, b int)").await.unwrap();
+        let name = "é".repeat(100_000);
+        let wanted = request("csv", "t", &[(&name, "a"), ("b", "b")]);
+        let file = format!("{name},b\nx,1\n\0,2\n");
+        let problems = invalid(import(&db, wanted, &file).await);
+        assert_eq!(problems.first.len(), 2);
+        for problem in &problems.first {
+            assert!(problem.message.len() < 600, "{}", problem.message.len());
+        }
+        let column = problems.first[0].column.as_ref().unwrap();
+        assert!(column.ends_with("é…") && column.len() < 510, "{}", column.len());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn finish_must_know_every_part() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int)").await.unwrap();
+        let import = begin(&db, same("csv", "t", &["a"])).await.unwrap();
+        import.part(0, b"a\n1\n").await.unwrap();
+        for wrong in [0, 2] {
+            let result = import.finish(wrong).await;
+            assert!(matches!(result, Err(ImportFail::OutOfOrder { expected: 1 })), "{result:?}");
+        }
+        assert_eq!(texts(&client, "select * from t").await, Vec::<String>::new());
+        import.part(1, b"2\n").await.unwrap();
+        assert_eq!(import.finish(2).await.unwrap(), outcome(2));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_role_without_plpgsql_is_told() {
+    both(|db| async move {
+        let client = db.client().await;
+        let role = format!("r_{}", db.config.database);
+        let setup = format!(
+            "{RAISING}; create table t(a lucky); create role {role} login password 'test';
+             grant insert on t to {role}; revoke usage on language plpgsql from public"
+        );
+        client.batch_execute(&setup).await.unwrap();
+        let mut limited = db.clone();
+        limited.config.user = role.clone();
+        let result = import(&limited, same("csv", "t", &["a"]), "a\n13\n").await;
+        let Err(ImportFail::Pg(fail)) = result else { panic!("{result:?}") };
+        let message = "This role may not use PL/pgSQL, which checking these values needs. Ask for \
+                       the USAGE privilege on the language plpgsql.";
+        assert_eq!(fail.message, message);
+        client.batch_execute(&format!("drop owned by {role}; drop role {role}")).await.unwrap();
+    })
+    .await;
+}
+
+/// An INSERT needs no right to use a type, so an import must not need it either.
+#[tokio::test]
+async fn a_type_that_the_role_may_not_use_works() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(RAISING).await.unwrap();
+        let role = format!("r_{}", db.config.database);
+        let setup = format!(
+            "create type mood as enum ('sad'); create table t(m mood, d jsonb, n lucky);
+             revoke usage on type mood from public;
+             create role {role} login password 'test'; grant insert on t to {role}"
+        );
+        client.batch_execute(&setup).await.unwrap();
+        let mut limited = db.clone();
+        limited.config.user = role.clone();
+        let wanted = same("csv", "t", &["m", "d", "n"]);
+        let file = "m,d,n\nsad,{},1\nhappy,{},1\nsad,{,1\nsad,{},13\n";
+        let problems = invalid(import(&limited, wanted.clone(), file).await);
+        let rows: Vec<_> = problems.first.iter().map(|p| (p.row, p.column.as_deref())).collect();
+        assert_eq!(rows, [(2, Some("m")), (3, Some("d")), (4, Some("n"))]);
+        assert_eq!(import(&limited, wanted, "m,d,n\nsad,{},1\n").await.unwrap(), outcome(1));
+        client.batch_execute(&format!("drop owned by {role}; drop role {role}")).await.unwrap();
+    })
+    .await;
+}
+
+/// A request to stop can arrive when nothing runs yet, or be caught. Then it needs another one.
+#[tokio::test]
+async fn cancel_asks_until_it_is_heard() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create table t(a int);
+                 create function deaf() returns trigger language plpgsql as $$ begin
+                     begin perform pg_sleep(60); exception when query_canceled then end;
+                     perform pg_sleep(60);
+                     return new;
+                 end $$;
+                 create trigger deaf before insert on t for each row execute function deaf()",
+            )
+            .await
+            .unwrap();
+        let import = begin(&db, same("csv", "t", &["a"])).await.unwrap();
+        import.part(0, b"a\n1\n").await.unwrap();
+        let (finished, cancelled) = tokio::join!(import.finish(1), async {
+            until(&client, &running("INSERT INTO")).await;
+            tokio::time::timeout(Duration::from_secs(20), import.cancel()).await
+        });
+        assert_eq!(cancelled, Ok(true));
+        assert!(finished.is_err());
+    })
+    .await;
+}
+
+/// `Imports` must know about work that took long, and about requests that only look.
+#[tokio::test]
+async fn each_use_starts_the_idle_time_again() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int)").await.unwrap();
+        let imports = Imports::new(Duration::from_millis(1500));
+        let begin = async || begin(&db, same("csv", "t", &["a"])).await.unwrap();
+        let (parts, looks) = (begin().await, begin().await);
+        let add = |import| {
+            imports
+                .add(Entry { connection: "c".into(), config: db.config.clone(), import })
+                .unwrap()
+        };
+        let (parts, looks) = (add(parts), add(looks));
+        let part = imports.get(&parts).unwrap();
+        for number in 0..5 {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            part.import.part(number, b"a\n").await.unwrap();
+            assert!(imports.get(&looks).is_some(), "{number}");
+        }
+        assert!(imports.get(&parts).is_some());
     })
     .await;
 }

@@ -37,8 +37,8 @@ async fn part(app: &App, import: &str, number: u64, text: &str) -> Response {
     app.put_bytes(&format!("{import}/chunks/{number}"), text.to_owned()).await
 }
 
-async fn finish(app: &App, import: &str) -> Response {
-    app.post(&format!("{import}/finish"), json!(null)).await
+async fn finish(app: &App, import: &str, parts: u64) -> Response {
+    app.post(&format!("{import}/finish"), json!({ "parts": parts })).await
 }
 
 async fn count(db: &TestDb) -> i64 {
@@ -81,13 +81,15 @@ async fn a_file_is_imported_over_http() {
         wanted["format"] = format;
         let begun = app.post(&format!("/api/connections/{id}/imports"), wanted).await.ok().json();
         let sql = "INSERT INTO \"public\".\"t\" (\"id\", \"name\")\n\
-                   SELECT c1::integer, c2::text\nFROM pg_temp.rustgres_import";
+                   SELECT r.c1, r.c2\nFROM pg_temp.rustgres_import AS i\n\
+                   CROSS JOIN LATERAL pg_catalog.json_to_record(i.data) \
+                   AS r(c1 integer, c2 pg_catalog.text)";
         assert_eq!(begun["sql"], sql);
         let import = format!("/api/imports/{}", begun["id"].as_str().unwrap());
         assert_eq!(part(&app, &import, 0, file).await.ok().json(), json!({ "rows": 2 }));
         assert_eq!(part(&app, &import, 1, ";three\n").await.ok().json(), json!({ "rows": 3 }));
         assert_eq!(count(&db).await, 0);
-        let done = finish(&app, &import).await.ok().json();
+        let done = finish(&app, &import, 2).await.ok().json();
         assert_eq!(done, json!({ "read": 3, "inserted": 3, "unexpected": [] }));
         assert_eq!(count(&db).await, 3);
 
@@ -95,7 +97,7 @@ async fn a_file_is_imported_over_http() {
         for _ in 0..2 {
             failed(&app.delete(&import).await, 409, "already_imported");
         }
-        assert_eq!(finish(&app, &import).await.ok().json(), done);
+        assert_eq!(finish(&app, &import, 2).await.ok().json(), done);
         assert_eq!(count(&db).await, 3);
         until(&client, NO_CONNECTION).await;
     })
@@ -157,7 +159,13 @@ async fn parts_must_come_in_order() {
         let mut statuses = [one.status.as_u16(), two.status.as_u16()];
         statuses.sort_unstable();
         assert_eq!(statuses, [200, 409]);
-        assert_eq!(finish(&app, &import).await.ok().json()["inserted"], 2);
+        // A part that got lost on the way is noticed.
+        for wrong in [1, 3] {
+            let answer = finish(&app, &import, wrong).await;
+            assert_eq!(failed(&answer, 409, "out_of_order")["expected"], 2);
+        }
+        assert_eq!(count(&db).await, 0);
+        assert_eq!(finish(&app, &import, 2).await.ok().json()["inserted"], 2);
         assert_eq!(count(&db).await, 2);
     })
     .await;
@@ -178,7 +186,7 @@ async fn cancelling_undoes_everything() {
         for (table, statement) in [("t", "INSERT INTO"), ("later", "COMMIT")] {
             let import = begin(&app, &id, request(table, &["a"])).await;
             part(&app, &import, 0, &file).await.ok();
-            let (finished, cancelled) = tokio::join!(finish(&app, &import), async {
+            let (finished, cancelled) = tokio::join!(finish(&app, &import, 1), async {
                 until(&client, &running(statement)).await;
                 app.delete(&import).await
             });
@@ -186,7 +194,7 @@ async fn cancelling_undoes_everything() {
             let error = failed(&finished, 422, "postgres");
             assert_eq!(error["error"]["pg"]["kind"], "cancelled");
             until(&client, NO_CONNECTION).await;
-            failed(&finish(&app, &import).await, 410, "import_ended");
+            failed(&finish(&app, &import, 1).await, 410, "import_ended");
             let sql = format!("select count(*) from {table}");
             assert_eq!(client.query_one(&sql, &[]).await.unwrap().get::<_, i64>(0), 0);
         }
@@ -218,13 +226,13 @@ async fn an_idle_import_is_undone() {
             part(&app, &import, number, "1\n").await.ok();
         }
         // Writing takes three seconds, and that is not idle.
-        finish(&app, &import).await.ok();
+        finish(&app, &import, 4).await.ok();
         assert_eq!(count(&db).await, 3);
 
         let import = begin(&app, id, request("t", &["a"])).await;
         part(&app, &import, 0, "a\n1\n").await.ok();
         until(&client, NO_CONNECTION).await;
-        let error = failed(&finish(&app, &import).await, 410, "import_ended");
+        let error = failed(&finish(&app, &import, 1).await, 410, "import_ended");
         assert_eq!(error["error"]["message"], "This import has ended and cannot go on.");
         failed(&app.delete(&import).await, 410, "import_ended");
         assert_eq!(count(&db).await, 3);
@@ -241,10 +249,10 @@ async fn an_import_finishes_when_the_browser_leaves() {
         let import = begin(&app, &id, request("t", &["a"])).await;
         part(&app, &import, 0, "a\n1\n2\n").await.ok();
         let request = format!("POST {import}/finish");
-        hang_up(&app, (&request, json!(null)), &client, &running("INSERT INTO")).await;
+        hang_up(&app, (&request, json!({ "parts": 1 })), &client, &running("INSERT INTO")).await;
         until(&client, "(SELECT count(*) = 2 FROM t)").await;
         until(&client, NO_CONNECTION).await;
-        assert_eq!(finish(&app, &import).await.ok().json()["inserted"], 2);
+        assert_eq!(finish(&app, &import, 1).await.ok().json()["inserted"], 2);
     })
     .await;
 }
@@ -262,11 +270,11 @@ async fn a_failed_import_leaves_no_connection() {
         assert_eq!(error["error"]["message"], format!("Line 3: {message}"));
         assert_eq!(error["broken"], json!({ "line": 3, "message": message }));
         until(&client, NO_CONNECTION).await;
-        failed(&finish(&app, &import).await, 410, "import_ended");
+        failed(&finish(&app, &import, 1).await, 410, "import_ended");
 
         let import = begin(&app, &id, request("t", &["a"])).await;
         part(&app, &import, 0, "a\nx\n").await.ok();
-        let error = failed(&finish(&app, &import).await, 422, "invalid_rows");
+        let error = failed(&finish(&app, &import, 1).await, 422, "invalid_rows");
         let problem = json!({ "row": 1, "line": 2, "column": "a",
             "message": "invalid input syntax for type integer: \"x\"" });
         assert_eq!(error["problems"], json!({ "rows": 1, "first": [problem] }));
@@ -281,7 +289,7 @@ async fn a_failed_import_leaves_no_connection() {
         let large = "\n".repeat(8 * 1024 * 1024 + 1);
         assert_eq!(part(&app, &import, 0, &large).await.status, 413);
         part(&app, &import, 0, "a\n1\n").await.ok();
-        assert_eq!(finish(&app, &import).await.ok().json()["inserted"], 1);
+        assert_eq!(finish(&app, &import, 1).await.ok().json()["inserted"], 1);
     })
     .await;
 }
@@ -318,11 +326,125 @@ async fn imports_need_a_login() {
         assert_eq!(app.post(path, json!({})).await.status, 401);
     }
     assert_eq!(part(&app, "/api/imports/x", 0, "a").await.status, 401);
-    assert_eq!(finish(&app, "/api/imports/x").await.status, 401);
+    assert_eq!(finish(&app, "/api/imports/x", 1).await.status, 401);
     assert_eq!(app.delete("/api/imports/x").await.status, 401);
     // The same requests exist for people who have logged in.
     let app = app.login().await;
     failed(&part(&app, "/api/imports/x", 0, "a").await, 410, "import_ended");
-    failed(&finish(&app, "/api/imports/x").await, 410, "import_ended");
+    failed(&finish(&app, "/api/imports/x", 1).await, 410, "import_ended");
     failed(&app.delete("/api/imports/x").await, 410, "import_ended");
+}
+
+/// The browser asks for more than a table on the screen can show.
+#[tokio::test]
+async fn a_preview_shortens_long_values() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        // Values of up to 10 KB stay whole, and so does the first longer one.
+        let (whole, large) = ("w".repeat(10_240), "é".repeat(4 * 1024 * 1024));
+        let some = "s".repeat(1_000_000);
+        let file = format!("a,b\n{whole},{some}\n{large},{some}\n");
+        let body = json!({ "format": { "type": "csv" }, "text": file, "last": true });
+        let path = format!("/api/connections/{id}/imports/preview");
+        let shown = app.post(&path, body).await.ok();
+        assert!(shown.body.len() < 1_100_000, "{}", shown.body.len());
+        let rows = &shown.json()["rows"];
+        assert_eq!(rows[0]["values"], json!([whole, some]));
+        let short = json!({ "short": "é".repeat(5120), "bytes": 8 * 1024 * 1024 });
+        assert_eq!(rows[1]["values"][0], short);
+        assert_eq!(rows[1]["values"][1]["bytes"], 1_000_000);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_import_ends_with_its_connection() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(SLOW).await.unwrap();
+        let (app, id) = connected(&db).await;
+        let path = format!("/api/connections/{id}");
+        let start = async || {
+            let import = begin(&app, &id, request("t", &["a"])).await;
+            part(&app, &import, 0, "a\n1\n").await.ok();
+            import
+        };
+        let changed = "The connection's settings were changed, so the import was undone.";
+
+        // A new name or colour changes nothing for the database.
+        let import = start().await;
+        let mut settings = form(&db);
+        settings["name"] = json!("another name");
+        app.put(&path, settings.clone()).await.ok();
+        part(&app, &import, 1, "2\n").await.ok();
+        settings["readOnly"] = json!(true);
+        app.put(&path, settings.clone()).await.ok();
+        let error = failed(&finish(&app, &import, 2).await, 410, "import_ended");
+        assert_eq!(error["error"]["message"], changed);
+        until(&client, NO_CONNECTION).await;
+        failed(&finish(&app, &import, 2).await, 410, "import_ended");
+        settings["readOnly"] = json!(false);
+        app.put(&path, settings.clone()).await.ok();
+
+        let import = start().await;
+        settings["defaultSchema"] = json!("public");
+        app.put(&path, settings.clone()).await.ok();
+        let error = failed(&part(&app, &import, 1, "2\n").await, 410, "import_ended");
+        assert_eq!(error["error"]["message"], changed);
+        until(&client, NO_CONNECTION).await;
+        assert_eq!(count(&db).await, 0);
+
+        // What was saved stays so.
+        let saved = start().await;
+        finish(&app, &saved, 1).await.ok();
+        // One waits, and one is being written.
+        let (waiting, writing) = (start().await, start().await);
+        let (finished, deleted) = tokio::join!(finish(&app, &writing, 1), async {
+            until(&client, &running("INSERT INTO")).await;
+            app.delete(&path).await
+        });
+        assert_eq!(deleted.status, 204);
+        assert_eq!(failed(&finished, 422, "postgres")["error"]["pg"]["kind"], "cancelled");
+        until(&client, NO_CONNECTION).await;
+        for import in [&waiting, &writing] {
+            failed(&finish(&app, import, 1).await, 410, "import_ended");
+        }
+        assert_eq!(finish(&app, &saved, 1).await.ok().json()["inserted"], 1);
+        assert_eq!(count(&db).await, 1);
+    })
+    .await;
+}
+
+/// The browser asks again when it got no answer, and must not hear that nothing happened.
+#[tokio::test]
+async fn an_uncertain_end_stays_uncertain() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create table t(a int);
+                 create function slow() returns trigger language plpgsql
+                     as $$ begin perform pg_sleep(60); return new; end $$;
+                 create constraint trigger slow after insert on t deferrable initially deferred
+                     for each row execute function slow()",
+            )
+            .await
+            .unwrap();
+        let (app, id) = connected(&db).await;
+        let import = begin(&app, &id, request("t", &["a"])).await;
+        part(&app, &import, 0, "a\n1\n").await.ok();
+        let (first, ()) = tokio::join!(finish(&app, &import, 1), async {
+            until(&client, &running("COMMIT")).await;
+            let end = "select pg_terminate_backend(pid) from pg_stat_activity
+                       where datname = current_database() and application_name = 'Rustgres'";
+            client.batch_execute(end).await.unwrap();
+        });
+        let message = first.json()["error"]["message"].as_str().unwrap().to_owned();
+        assert!(message.contains("may be in the table or not"), "{message}");
+        for _ in 0..2 {
+            let again = finish(&app, &import, 1).await;
+            assert_eq!((again.status, again.json()), (first.status, first.json()));
+        }
+    })
+    .await;
 }

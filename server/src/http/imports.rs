@@ -7,7 +7,11 @@ use crate::{
         csv::guess_delimiter,
         detect::{Detector, Kind},
     },
-    pg::import::{Import, ImportFail, Request},
+    pg::{
+        event::{Cell, LONG_VALUES},
+        import::{Import, ImportFail, Request},
+        imports::Entry,
+    },
 };
 use axum::{
     Json,
@@ -25,6 +29,8 @@ pub const PART_LIMIT: usize = 8 * 1024 * 1024;
 const PREVIEW_ROWS: usize = 100;
 /// How much a preview reads before it looks whether it has enough rows.
 const PREVIEW_SLICE: usize = 4096;
+
+const ENDED: &str = "This import has ended and cannot go on.";
 
 type Result<T> = std::result::Result<T, ApiError>;
 
@@ -56,7 +62,8 @@ struct Column {
 struct Row {
     row: u64,
     line: u64,
-    values: Option<Vec<Option<String>>>,
+    /// Long ones may be shortened, as in a result.
+    values: Option<Vec<Cell>>,
     error: Option<String>,
 }
 
@@ -80,6 +87,7 @@ fn read_start(start: &Start) -> std::result::Result<Preview, String> {
     preview.delimiter = quote.map(|quote| guess_delimiter(start.text.as_bytes(), quote));
     let mut detectors: Vec<Detector> = Vec::new();
     let mut names = Vec::new();
+    let mut allowance = LONG_VALUES;
     let mut add = |known: &[String], row: crate::import::Row| {
         if preview.rows.len() == PREVIEW_ROWS {
             return;
@@ -91,7 +99,8 @@ fn read_start(start: &Start) -> std::result::Result<Preview, String> {
         let (values, error) = match row.values {
             Ok(values) => {
                 detectors.iter_mut().zip(&values).for_each(|(detector, value)| detector.add(value));
-                (Some(values.into_iter().map(text).collect()), None)
+                let cells = values.iter().map(|value| cell(value, &mut allowance)).collect();
+                (Some(cells), None)
             }
             Err(message) => (None, Some(message)),
         };
@@ -121,7 +130,7 @@ fn read_start(start: &Start) -> std::result::Result<Preview, String> {
     }
     // Objects that came before a new name have no value for it.
     for values in preview.rows.iter_mut().filter_map(|row| row.values.as_mut()) {
-        values.resize(names.len(), None);
+        values.resize(names.len(), Cell::Null);
     }
     let kinds = detectors.iter().map(Detector::kind).chain(std::iter::repeat(Kind::Text));
     preview.columns =
@@ -129,12 +138,14 @@ fn read_start(start: &Start) -> std::result::Result<Preview, String> {
     Ok(preview)
 }
 
-fn text(value: Value) -> Option<String> {
-    match value {
+fn cell(value: &Value, allowance: &mut usize) -> Cell {
+    let text = match value {
         Value::Null => None,
-        Value::Text(text) | Value::Number(text) | Value::Json(text) => Some(text),
-        Value::Bool(value) => Some(value.to_string()),
-    }
+        Value::Text(text) | Value::Number(text) | Value::Json(text) => Some(text.as_str()),
+        Value::Bool(true) => Some("true"),
+        Value::Bool(false) => Some("false"),
+    };
+    Cell::new(text, allowance)
 }
 
 pub async fn begin(
@@ -148,7 +159,8 @@ pub async fn begin(
         Err(fail) => return Ok(failure(fail)),
     };
     let sql = import.sql().to_owned();
-    let id = app.imports.add(import).map_err(|e| ApiError::internal(e.to_string()))?;
+    let entry = Entry { connection: id, config, import };
+    let id = app.imports.add(entry).map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(json!({ "id": id, "sql": sql })).into_response())
 }
 
@@ -158,32 +170,61 @@ pub async fn part(
     Path((id, number)): Path<(String, u64)>,
     part: Bytes,
 ) -> Result<Response> {
-    let import = find(&app, &id)?;
-    Ok(answer(to_the_end(async move { import.part(number, &part).await }).await?))
+    let entry = unchanged(&app, &id).await?;
+    Ok(answer(to_the_end(async move { entry.import.part(number, &part).await }).await?))
 }
 
-pub async fn finish(State(app): State<AppState>, Path(id): Path<String>) -> Result<Response> {
-    let import = find(&app, &id)?;
-    Ok(answer(to_the_end(async move { import.finish().await }).await?))
+#[derive(Deserialize)]
+pub struct Finish {
+    /// How many parts the file has.
+    parts: u64,
+}
+
+pub async fn finish(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Json(Finish { parts }): Json<Finish>,
+) -> Result<Response> {
+    let entry = unchanged(&app, &id).await?;
+    Ok(answer(to_the_end(async move { entry.import.finish(parts).await }).await?))
 }
 
 pub async fn cancel(State(app): State<AppState>, Path(id): Path<String>) -> Result<StatusCode> {
-    let import = find(&app, &id)?;
-    if !to_the_end(async move { import.cancel().await }).await? {
-        let message = "This import can no longer be undone. Its rows were saved, or the connection \
-                       was lost while Postgres was saving them.";
-        return Err(ApiError::new(StatusCode::CONFLICT, "already_imported", message));
+    let entry = find(&app, &id)?;
+    if undo(&app, id, entry).await? {
+        return Ok(StatusCode::NO_CONTENT);
     }
-    app.imports.remove(&id);
-    Ok(StatusCode::NO_CONTENT)
+    let message = "This import can no longer be undone. Its rows were saved, or the connection was \
+                   lost while Postgres was saving them.";
+    Err(ApiError::new(StatusCode::CONFLICT, "already_imported", message))
 }
 
-fn find(app: &AppState, id: &str) -> Result<Arc<Import>> {
-    app.imports.get(id).ok_or_else(ended)
+/// False when it is too late.
+async fn undo(app: &AppState, id: String, entry: Arc<Entry>) -> Result<bool> {
+    let imports = app.imports.clone();
+    to_the_end(async move { imports.cancel(&id, &entry).await }).await
 }
 
-fn ended() -> ApiError {
-    let message = "This import has ended and cannot go on.";
+fn find(app: &AppState, id: &str) -> Result<Arc<Entry>> {
+    app.imports.get(id).ok_or_else(|| ended(ENDED))
+}
+
+/// Finds an import, and undoes it when the settings of its connection are not the same any more.
+/// The connection may be read-only now, for example. An import that was saved stays so.
+async fn unchanged(app: &AppState, id: &str) -> Result<Arc<Entry>> {
+    let entry = find(app, id)?;
+    let same = match resolve(app, &entry.connection).await {
+        Ok(config) => config == entry.config,
+        Err(e) if e.status == StatusCode::NOT_FOUND => false,
+        Err(e) => return Err(e),
+    };
+    if same || !undo(app, id.to_owned(), entry.clone()).await? {
+        return Ok(entry);
+    }
+    Err(ended("The connection's settings were changed, so the import was undone."))
+}
+
+fn ended(message: &str) -> ApiError {
     ApiError::new(StatusCode::GONE, "import_ended", message)
 }
 
@@ -199,7 +240,7 @@ fn failure(fail: ImportFail) -> Response {
     let (error, more) = match fail {
         ImportFail::Pg(fail) => (fail.into(), None),
         ImportFail::Refused(message) => (ApiError::invalid(message), None),
-        ImportFail::Ended => (ended(), None),
+        ImportFail::Ended => (ended(ENDED), None),
         ImportFail::Broken(broken) => {
             let message = format!("Line {}: {}", broken.line, broken.message);
             let error = ApiError::new(unprocessable, "broken_file", message);

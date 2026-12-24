@@ -12,12 +12,17 @@ pub const MAX_COLUMNS: usize = 1600;
 /// The most bytes in one row, so that a forgotten quote cannot fill the memory.
 pub const MAX_ROW: usize = 16 * 1024 * 1024;
 
+/// How much memory stays reserved for the next row after a long one.
+const MAX_KEPT: usize = 1024 * 1024;
 /// The most bytes in all names of a JSON file, because they stay in memory.
 const MAX_NAMES: usize = 1024 * 1024;
 
 /// The most empty lines before the first row of a CSV file without names. They become rows all at
 /// once when that row turns out to have one column.
 pub const MAX_EMPTY: u64 = 1_000_000;
+
+/// The most bytes of a text that a message repeats.
+pub const MAX_MESSAGE: usize = 500;
 
 const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 
@@ -107,6 +112,32 @@ impl Broken {
     fn not_utf8(line: u64) -> Broken {
         Broken::new(line, "The row holds bytes that are not UTF-8 text.")
     }
+}
+
+/// Cuts a long message, or a long name in one. Both can be as long as a row, and a file can have
+/// very many mistakes.
+pub fn shorten(text: &str) -> String {
+    match text.get(..text.floor_char_boundary(MAX_MESSAGE)) {
+        Some(start) if start.len() < text.len() => format!("{start}…"),
+        _ => text.to_owned(),
+    }
+}
+
+/// Adds to the text of an unfinished row. A row has a limit, so its buffer needs no more either,
+/// though `Vec` would double it.
+fn append(row: &mut Vec<u8>, more: &[u8]) {
+    let needed = row.len() + more.len();
+    if needed > row.capacity() {
+        let wanted = (row.capacity() * 2).min(MAX_ROW).max(needed);
+        row.reserve_exact(wanted - row.len());
+    }
+    row.extend_from_slice(more);
+}
+
+/// Makes room for the next row, and gives the memory of a long one back.
+fn clear(row: &mut Vec<u8>) {
+    row.clear();
+    row.shrink_to(MAX_KEPT);
 }
 
 /// Takes each row, with the names of the columns that are known by then.

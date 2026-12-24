@@ -178,7 +178,7 @@ try {
     }
   }
   await send(part);
-  const { inserted } = JSON.parse(await call(`/api/imports/${id}/finish`, { method: "POST" }));
+  const { inserted } = JSON.parse(await call(`/api/imports/${id}/finish`, json({ parts: number })));
   if (inserted !== ROWS) throw new Error(`Imported ${inserted} rows`);
   // The highest value so far, so this step must stay the last one.
   results["Memory while importing 1,000,000 rows"] = Math.max(memory(), peakMemory());

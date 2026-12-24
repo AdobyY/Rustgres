@@ -1,6 +1,6 @@
 //! Reads the objects of a JSON list, or of the lines of a JSONL file.
 
-use super::{Broken, MAX_COLUMNS, MAX_NAMES, MAX_ROW, Table, Value};
+use super::{Broken, MAX_COLUMNS, MAX_NAMES, MAX_ROW, Table, Value, append, clear, shorten};
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
@@ -59,7 +59,7 @@ impl Lines {
                 Ok(()) => {}
             }
         }
-        self.rest.clear();
+        clear(&mut self.rest);
         Ok(())
     }
 }
@@ -218,7 +218,7 @@ impl List {
             Mistake::Names(broken) => broken,
         })?;
         self.line += line_breaks(object);
-        self.rest.clear();
+        clear(&mut self.rest);
         self.place = Place::AfterObject;
         Ok(())
     }
@@ -229,7 +229,7 @@ fn keep(rest: &mut Vec<u8>, more: &[u8], line: u64) -> Result<(), Broken> {
     if rest.len() + more.len() > MAX_ROW {
         return Err(Broken::too_large(line));
     }
-    rest.extend_from_slice(more);
+    append(rest, more);
     Ok(())
 }
 
@@ -293,6 +293,7 @@ impl Objects {
                 Err(reason) => invalid = Some(reason),
                 Ok(value) => match values.get_mut(place) {
                     Some(Some(_)) => {
+                        let name = shorten(&name);
                         invalid = Some(format!("The name \"{name}\" appears twice in the row."));
                     }
                     Some(empty) => *empty = Some(value),
@@ -336,6 +337,7 @@ fn value(name: &str, raw: &str) -> Result<Value, String> {
     Ok(match raw.as_bytes().first() {
         Some(b'"') => {
             let cannot = |what| {
+                let name = shorten(name);
                 format!("The value of \"{name}\" holds {what}, which Postgres cannot store.")
             };
             // Escapes such as `\ud83e` stand for one half of a pair.
@@ -395,7 +397,7 @@ pub fn each_item(
     let mut result = Ok(());
     let items = Items { name, each, result: &mut result };
     let read = serde_json::Deserializer::from_str(list).deserialize_seq(items);
-    read.map_err(|_| format!("The value of \"{name}\" is not a valid list."))?;
+    read.map_err(|_| format!("The value of \"{}\" is not a valid list.", shorten(name)))?;
     result
 }
 

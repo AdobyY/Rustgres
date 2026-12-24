@@ -1,13 +1,21 @@
 //! Open imports by id, undone when nobody goes on with them.
 
-use super::import::Import;
+use super::{connect::ConnConfig, import::Import};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
 
-type Entries = Mutex<HashMap<String, Arc<Import>>>;
+pub struct Entry {
+    /// The id of the saved connection.
+    pub connection: String,
+    /// Its settings when the import began.
+    pub config: ConnConfig,
+    pub import: Import,
+}
+
+type Entries = Mutex<HashMap<String, Arc<Entry>>>;
 
 /// An import that has ended stays for a while too, so that its result can be asked for again.
 pub struct Imports {
@@ -24,29 +32,44 @@ impl Imports {
     }
 
     /// Keeps the import, and returns its new id.
-    pub fn add(&self, import: Import) -> Result<String, getrandom::Error> {
+    pub fn add(&self, entry: Entry) -> Result<String, getrandom::Error> {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes)?;
         let id = format!("i{:032x}", u128::from_be_bytes(bytes));
-        import.touch();
-        lock(&self.entries).insert(id.clone(), Arc::new(import));
+        entry.import.touch();
+        lock(&self.entries).insert(id.clone(), Arc::new(entry));
         Ok(id)
     }
 
-    pub fn get(&self, id: &str) -> Option<Arc<Import>> {
+    pub fn get(&self, id: &str) -> Option<Arc<Entry>> {
         let entries = lock(&self.entries);
-        let import = entries.get(id)?;
+        let entry = entries.get(id)?;
         // The clean-up looks at this under the same lock, so it cannot come in between.
-        import.touch();
-        Some(import.clone())
+        entry.import.touch();
+        Some(entry.clone())
     }
 
-    pub fn remove(&self, id: &str) -> Option<Arc<Import>> {
-        lock(&self.entries).remove(id)
+    /// Undoes the import and forgets it. False when that is no longer possible.
+    pub async fn cancel(&self, id: &str, entry: &Entry) -> bool {
+        let undone = entry.import.cancel().await;
+        if undone {
+            lock(&self.entries).remove(id);
+        }
+        undone
+    }
+
+    /// Undoes what is open on a connection that was deleted.
+    pub async fn close(&self, connection: &str) {
+        let of_it = |(id, entry): (&String, &Arc<Entry>)| (id.clone(), entry.clone());
+        let mut open: Vec<_> = lock(&self.entries).iter().map(of_it).collect();
+        open.retain(|(_, entry)| entry.connection == connection);
+        for (id, entry) in open {
+            self.cancel(&id, &entry).await;
+        }
     }
 }
 
-fn lock(entries: &Entries) -> MutexGuard<'_, HashMap<String, Arc<Import>>> {
+fn lock(entries: &Entries) -> MutexGuard<'_, HashMap<String, Arc<Entry>>> {
     entries.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -57,6 +80,6 @@ async fn clean_up(entries: Weak<Entries>, idle: Duration) {
         timer.tick().await;
         let Some(entries) = entries.upgrade() else { return };
         // Dropping an import closes its connection, so Postgres undoes what it did.
-        lock(&entries).retain(|_, import| import.idle() < idle);
+        lock(&entries).retain(|_, entry| entry.import.idle() < idle);
     }
 }
