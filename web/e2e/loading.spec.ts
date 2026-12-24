@@ -75,6 +75,17 @@ test("shortcuts wait while Settings are on their way", async ({ workspace: page 
   await expect(query2(page)).toHaveCount(0);
 });
 
+test("Escape while Settings are on their way keeps what the connection form holds", async ({ workspace: page }) => {
+  const arrive = await hold(page);
+  await button(page, "Add connection").click();
+  await page.getByLabel("Name").fill("half written");
+  await page.keyboard.press("Control+,");
+  await page.keyboard.press("Escape");
+  arrive();
+  await expect(settings(page)).toBeVisible();
+  await expect(page.getByLabel("Name")).toHaveValue("half written");
+});
+
 test("a view that cannot be loaded says so and can be tried again", async ({ workspace: page }) => {
   await page.route(LATER, (route) => route.abort());
   await command(page, "Open the full history");

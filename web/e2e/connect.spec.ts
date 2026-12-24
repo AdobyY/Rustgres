@@ -166,3 +166,21 @@ test("the palette offers only what works on the connection screens", async ({ pa
   await expect(editor(page)).toBeVisible();
   expect(await offered(page)).toContain("Close tab");
 });
+
+test("leaving the palette or Settings with Escape keeps what the form holds", async ({ workspace: page }) => {
+  await button(page, "Add connection").click();
+  const name = page.getByLabel("Name");
+  await name.fill("half written");
+  for (const [keys, title] of [["Control+k", "Search commands"], ["Control+,", "Settings"]] as const) {
+    await page.keyboard.press(keys);
+    const dialog = page.getByRole("dialog", { name: title });
+    await expect(dialog).toBeVisible();
+    // A click beside the controls takes the focus out of the dialog.
+    if (title === "Settings") await dialog.getByRole("heading").first().click();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(name).toHaveValue("half written");
+  }
+  await page.keyboard.press("Escape");
+  await expect(editor(page)).toBeVisible();
+});
