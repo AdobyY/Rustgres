@@ -284,14 +284,14 @@ other sites.
 
 ## Size and speed
 
-Measured with `node scripts/budgets.mjs` on 2026-12-23, on an amd64 PC with
+Measured with `node scripts/budgets.mjs` on 2026-12-24, on an amd64 PC with
 Docker Desktop. CI fails when a limit is exceeded.
 
 | | Measured | Limit |
 |---|---|---|
 | Image, compressed | 4.3 MB | 20 MB |
-| Start until ready | 0.17 s | 1 s |
-| First page load, compressed | 277 KB | 300 KB |
+| Start until ready | 0.16 s | 1 s |
+| First page load, compressed | 278 KB | 300 KB |
 | Memory when idle | 3 MB | 30 MB |
 | Memory while reading 1,000,000 rows | 7 MB | 60 MB |
 | Memory while importing 1,000,000 rows | 16 MB | 60 MB |
