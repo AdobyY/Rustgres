@@ -69,7 +69,7 @@ impl App {
             database_url: None,
         };
         change(&mut config);
-        let store = Store::open(dir.path(), None).unwrap();
+        let store = Store::open(&config.data_dir, config.key).unwrap();
         App { router: router(AppState::new(config, store)), cookie: None, _dir: Arc::new(dir) }
     }
 
