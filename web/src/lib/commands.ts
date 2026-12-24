@@ -54,7 +54,8 @@ async function leave() {
   if (await tabs.leave()) await logOut();
 }
 
-const COMMANDS: Command[] = [
+/** These act on the workspace. */
+const WORKSPACE: Command[] = [
   { id: "run", title: "Run statement or selection", shortcut: "Ctrl+Enter", within: "editor", enabled: idle, run: () => run(query()!) },
   { id: "run-all", title: "Run everything", shortcut: "Ctrl+Shift+Enter", within: "editor", enabled: idle, run: () => runAll(query()!) },
   {
@@ -93,11 +94,15 @@ const COMMANDS: Command[] = [
   { id: "sort-down", title: "Sort column descending", shortcut: "Alt+Down", within: "grid", enabled: () => !!grid(), run: () => grid()!.sort(true) },
   { id: "reload", title: "Reload rows", enabled: () => !!table(), run: () => report(table()!.reload()) },
   { id: "refresh", title: "Refresh all schemas", enabled: () => !!app.connectionId, run: () => void catalog.refresh() },
-  { id: "tree", title: "Show or hide the sidebar", shortcut: "Alt+B", enabled: () => !app.form, run: toggleTree },
+  { id: "tree", title: "Show or hide the sidebar", shortcut: "Alt+B", enabled: always, run: toggleTree },
   { id: "results", title: "Show or hide results", shortcut: "Alt+J", enabled: () => !!query(), run: toggleResults },
-  { id: "explorer", title: "Show the explorer", enabled: () => !app.form, run: () => showSidebar("explorer") },
-  { id: "saved", title: "Show saved queries", enabled: () => !app.form, run: () => showSidebar("saved") },
+  { id: "explorer", title: "Show the explorer", enabled: always, run: () => showSidebar("explorer") },
+  { id: "saved", title: "Show saved queries", enabled: always, run: () => showSidebar("saved") },
   { id: "clear-history", title: "Clear history", enabled: () => !!app.connectionId, run: () => report(history.clear()) },
+];
+
+/** These work on every screen. */
+const EVERYWHERE: Command[] = [
   { id: "settings", title: "Settings", shortcut: "Ctrl+,", enabled: always, run: () => (app.settings = "general") },
   { id: "theme", title: "Change theme", enabled: always, run: nextTheme },
   { id: "connections", title: "Manage connections", enabled: always, run: () => (app.form = "choose") },
@@ -106,6 +111,12 @@ const COMMANDS: Command[] = [
   { id: "delete-connection", title: "Delete connection", enabled: () => !!currentConnection() && app.connectionId !== "env", run: () => report(deleteConnection()) },
   { id: "palette", title: "Search commands", shortcut: "Ctrl+K", enabled: always, run: () => (app.palette = "commands") },
   { id: "log-out", title: "Log out", enabled: always, run: () => report(leave()) },
+];
+
+const COMMANDS: Command[] = [
+  // The connection screens cover the workspace, and nobody should change what they cannot see.
+  ...WORKSPACE.map((command) => ({ ...command, enabled: () => !app.form && command.enabled() })),
+  ...EVERYWHERE,
 ];
 
 /** The shortcuts, for the list in Settings. */

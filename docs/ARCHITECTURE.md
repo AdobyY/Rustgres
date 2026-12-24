@@ -61,7 +61,8 @@ what Postgres said, as received.
   edits), `catalog`, `history`, `saved`, `layout`, `preferences` and `app`.
 - `lib/api.ts` is the only place that calls the server.
 - `lib/commands.ts` lists every command once. The palette, shortcuts and buttons
-  use that list.
+  use that list. The commands in `WORKSPACE` are off while a connection screen
+  covers the workspace.
 - `lib/grid/` holds the grid's arithmetic and its cache of pages, without any
   markup. `Grid.svelte` draws only the visible cells.
 
