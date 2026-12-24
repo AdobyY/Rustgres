@@ -6,7 +6,7 @@ use common::{
     both,
 };
 use rustgres::pg::{
-    event::PgFail,
+    event::{FailKind, PgFail},
     import::{Import, ImportFail, Outcome, Problem, Problems, Progress, Request, Unexpected},
     imports::{Entry, Imports},
 };
@@ -1385,6 +1385,173 @@ async fn each_use_starts_the_idle_time_again() {
             assert!(imports.get(&looks).is_some(), "{number}");
         }
         assert!(imports.get(&parts).is_some());
+    })
+    .await;
+}
+
+/// Makes new connections to this database keep the view of the data that they began with, or not.
+async fn set_isolation(db: &TestDb, client: &Client, level: &str) {
+    let name = &db.config.database;
+    let sql = format!("alter database {name} set default_transaction_isolation = '{level}'");
+    client.batch_execute(&sql).await.unwrap();
+}
+
+const CHANGED: &str = "The table was changed after this import began, so nothing was written.";
+
+/// The values are judged by what the table was when the import began.
+#[tokio::test]
+async fn a_table_that_changed_meanwhile_gets_nothing() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table other(a text)").await.unwrap();
+        let long = "x".repeat(70);
+        let retype = |to: &str| format!("alter table t alter a type {to} using null");
+        let mut cases = vec![
+            // Postgres would cut these without a word.
+            ("text", long.as_str(), retype("name")),
+            ("varchar(20)", "hello", retype("\"char\"")),
+            ("timestamp", "2026-01-02 03:04:05", retype("date")),
+            ("varchar(20)", "a   ", retype("varchar(3)")),
+            ("numeric(9,3)", "1.234", retype("numeric(9,1)")),
+            ("text", long.as_str(), retype("label")),
+            ("words", "{hello}", retype("\"char\"[]")),
+            // An import that sees only what was there at its start cannot look this type up.
+            ("words", "{hello}", format!("create domain new as name; {}", retype("new[]"))),
+            ("text", "x", "alter table t rename to old; create view t as table old".into()),
+            ("text", "x", "alter table t rename to old; create view t as table other".into()),
+            (
+                "text",
+                "x",
+                "alter table t rename to old; create view t as select a from other group by a"
+                    .into(),
+            ),
+            ("text", "x", "alter table t rename to old; create table t(a text)".into()),
+            ("text", "x", "alter table t rename to old".into()),
+            ("text", "x", "drop table t; create table t(a text)".into()),
+            ("text", "x", "alter table t drop a, add a text".into()),
+            ("text", "x", "alter table t rename a to b; alter table t rename n to a".into()),
+            ("text", "x", "alter table t rename a to b".into()),
+            (
+                "text",
+                "x",
+                "alter table t drop a, add a text generated always as ('g') stored".into(),
+            ),
+            (
+                "int",
+                "1",
+                "alter table t alter a set not null, alter a add generated always as identity"
+                    .into(),
+            ),
+        ];
+        if db.version < 16 {
+            // The view keeps the number of the table.
+            let rule = "create rule \"_RETURN\" as on select to t do instead \
+                        select a, null::text as n from other";
+            cases.push(("text", "x", rule.into()));
+        }
+        for level in ["read committed", "repeatable read", "serializable"] {
+            set_isolation(&db, &client, level).await;
+            for (kind, value, change) in &cases {
+                let setup = format!(
+                    "drop schema public cascade; create schema public;
+                     create domain label as name; create domain words as text[];
+                     create table other(a text); create table t(a {kind}, n text)"
+                );
+                client.batch_execute(&setup).await.unwrap();
+                let import = begin(&db, same("csv", "t", &["a"])).await.unwrap();
+                import.part(0, format!("a\n{value}\n").as_bytes()).await.unwrap();
+                client.batch_execute(change).await.unwrap();
+                let message = refused(import.finish(1).await);
+                assert!(message.starts_with(CHANGED), "{level}, {change}: {message}");
+                until(&client, NO_CONNECTION).await;
+                for table in ["t", "old", "other"] {
+                    let found = texts(&client, &format!("select to_regclass('{table}')")).await;
+                    if found != ["()"] {
+                        let rows = texts(&client, &format!("select * from {table}")).await;
+                        assert_eq!(rows, Vec::<String>::new(), "{level}, {change}: {table}");
+                    }
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_change_that_does_not_matter_stops_nothing() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create type mood as enum ('sad')").await.unwrap();
+        for level in ["read committed", "repeatable read", "serializable"] {
+            set_isolation(&db, &client, level).await;
+            for change in [
+                "alter table t add extra text",
+                "alter table t add extra text not null default 'x'",
+                "alter table t drop b",
+                "alter table t alter b type bigint, alter a set default 5",
+                "create index on t(a); create trigger z before update on t for each row
+                     execute function suppress_redundant_updates_trigger()",
+                "create table part partition of t for values in (2); truncate t",
+                "alter type mood add value if not exists 'happy'",
+            ] {
+                let setup = "drop table if exists t;
+                             create table t(b int, a int, v varchar(9), m mood) partition by list (a);
+                             create table rest partition of t default";
+                client.batch_execute(setup).await.unwrap();
+                let import = begin(&db, same("csv", "t", &["a", "v", "m"])).await.unwrap();
+                import.part(0, b"a,v,m\n1,x,sad\n2,y,sad\n").await.unwrap();
+                client.batch_execute(change).await.unwrap();
+                assert_eq!(import.finish(1).await.unwrap(), outcome(2), "{level}: {change}");
+                let rows = texts(&client, "select a, v, m from t order by a").await;
+                assert_eq!(rows, ["(1,x,sad)", "(2,y,sad)"], "{level}: {change}");
+            }
+        }
+    })
+    .await;
+}
+
+/// The table can be in use by a change that has not ended.
+#[tokio::test]
+async fn an_import_waits_for_a_change_of_the_table() {
+    both(|db| async move {
+        let client = db.client().await;
+        let waiting = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+                                AND wait_event_type = 'Lock')";
+        client.batch_execute("create table t(a text)").await.unwrap();
+        for level in ["read committed", "repeatable read"] {
+            set_isolation(&db, &client, level).await;
+            for end in ["commit", "rollback", "cancel"] {
+                let import = begin(&db, same("csv", "t", &["a"])).await.unwrap();
+                import.part(0, format!("a\n{}\n", "x".repeat(70)).as_bytes()).await.unwrap();
+                let changing = db.client().await;
+                let change = "begin; alter table t alter a type name";
+                changing.batch_execute(change).await.unwrap();
+                let (finished, cancelled) = tokio::join!(import.finish(1), async {
+                    until(&client, waiting).await;
+                    if end == "cancel" {
+                        let limit = Duration::from_secs(5);
+                        let cancelled = tokio::time::timeout(limit, import.cancel()).await;
+                        changing.batch_execute("rollback").await.unwrap();
+                        return cancelled.unwrap();
+                    }
+                    changing.batch_execute(end).await.unwrap();
+                    false
+                });
+                match end {
+                    "commit" => assert!(refused(finished).starts_with(CHANGED)),
+                    "rollback" => assert_eq!(finished.unwrap(), outcome(1)),
+                    _ => {
+                        let Err(ImportFail::Pg(fail)) = finished else { panic!("{finished:?}") };
+                        assert!(cancelled && fail.kind == FailKind::Cancelled, "{fail:?}");
+                    }
+                }
+                let rows = texts(&client, "select length(a::text) from t").await;
+                let expected: &[&str] = if end == "rollback" { &["(70)"] } else { &[] };
+                assert_eq!(rows, expected, "{level}: {end}");
+                let again = "drop table t; create table t(a text)";
+                client.batch_execute(again).await.unwrap();
+            }
+        }
     })
     .await;
 }

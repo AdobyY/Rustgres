@@ -45,6 +45,9 @@ const LONG: usize = 1024;
 const CANCEL_AGAIN: Duration = Duration::from_secs(1);
 /// The most invalid values that are described.
 const MAX_PROBLEMS: usize = 1000;
+/// What to say when the rows were judged by a table that is not the same any more.
+const CHANGED: &str = "The table was changed after this import began, so nothing was written. \
+                       Import the file again.";
 /// The most dimensions that an array of Postgres can have.
 const MAX_DIMENSIONS: usize = 6;
 /// The temporary table.
@@ -201,6 +204,8 @@ struct Open {
     copy: Statement,
     reader: Reader,
     rows: Rows,
+    /// What the values are made for.
+    layout: Layout,
     /// Whether this Postgres can check values without a function of ours.
     quick: bool,
     /// The number of the next part.
@@ -215,7 +220,7 @@ impl Import {
         }
         let reader = Reader::new(&request.format).map_err(ImportFail::Refused)?;
         let Connected { client, tls, lost, .. } = config.connect().await?;
-        let Described { meta, targets, quick } = describe(&client, &request).await?;
+        let Described { meta, layout, targets, quick } = describe(&client, &request).await?;
         begin_transaction(&client).await?;
         let copy = client.prepare(&format!("COPY {STAGE} FROM STDIN")).await?;
         let rows = Rows {
@@ -229,7 +234,7 @@ impl Import {
         };
         let sql = insert_sql(&meta, &rows.targets);
         let token = client.cancel_token();
-        let open = Open { client, copy, reader, rows, quick, next: 0 };
+        let open = Open { client, copy, reader, rows, layout, quick, next: 0 };
         Ok(Import {
             sql,
             token,
@@ -272,16 +277,17 @@ impl Import {
         }
         let mut open = stage.take_at(parts)?;
         self.copy(&mut open, None).await?;
-        let Open { client, mut rows, quick, .. } = *open;
+        let Open { client, mut rows, layout, quick, .. } = *open;
         // A JSON file without rows has no names, and one with nothing but invalid rows neither.
         if rows.problems.rows == 0 && (rows.header || rows.read > 0) {
             rows.check_names()?;
         }
+        let insert = self.keep_table(&client, &layout).await?;
         self.check(&client, &mut rows, quick).await?;
         if rows.problems.rows > 0 {
             return Err(ImportFail::Invalid(rows.problems));
         }
-        let inserted = self.step(client.execute(&self.sql, &[])).await?;
+        let inserted = self.step(client.execute(&insert, &[])).await?;
         let outcome = Outcome { read: rows.read, inserted, unexpected: rows.unexpected() };
         self.go_on()?;
         // From here on only the answer of Postgres tells how it ended.
@@ -379,6 +385,19 @@ impl Import {
         Ok(())
     }
 
+    /// Makes sure that the table is still what the import began with, and stays so until the end.
+    /// Returns the statement that writes the rows.
+    async fn keep_table(&self, client: &Client, begun: &Layout) -> Result<Statement, ImportFail> {
+        // This takes the lock of an INSERT. `LOCK TABLE` would refuse a role that may insert into
+        // some columns only.
+        let insert = self.step(client.prepare(&self.sql)).await.map_err(unsuitable)?;
+        let now = self.step(Layout::read(client, begun.sql.clone())).await.map_err(unsuitable)?;
+        match now == *begun {
+            true => Ok(insert),
+            false => Err(ImportFail::Refused(CHANGED.into())),
+        }
+    }
+
     /// Runs one statement, unless the user has cancelled.
     async fn step<T>(
         &self,
@@ -413,6 +432,21 @@ fn cancelled() -> PgFail {
     PgFail::new(FailKind::Cancelled, "The import was cancelled, and nothing was written.")
 }
 
+/// Recognizes the errors of a statement that does not suit the table any more.
+fn unsuitable(fail: ImportFail) -> ImportFail {
+    let ImportFail::Pg(pg) = &fail else { return fail };
+    // The class 42 has the mistakes in a statement, and this one had none when the import began.
+    let mistake = pg.sqlstate.as_deref().is_some_and(|state| state.starts_with("42"));
+    let changed = (mistake && !pg.is(&SqlState::INSUFFICIENT_PRIVILEGE))
+        || pg.is(&SqlState::INVALID_SCHEMA_NAME)
+        // Some views take no rows.
+        || pg.is(&SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE);
+    match changed {
+        true => ImportFail::Refused(format!("{CHANGED} ({})", pg.message)),
+        false => fail,
+    }
+}
+
 /// Refuses what no table can take.
 fn check_choice(request: &Request) -> Result<(), ImportFail> {
     if request.columns.is_empty() {
@@ -431,8 +465,57 @@ fn check_choice(request: &Request) -> Result<(), ImportFail> {
     Ok(())
 }
 
+/// Which table a name means, and the place, type and length or precision of the chosen columns.
+///
+/// Postgres tells all of this about a statement that it has not run. Unlike the catalogs, that is
+/// always the present state, even in a transaction that sees only what was there when it began.
+/// It also needs no right to read the table, and locks it until the transaction ends.
+///
+/// For a domain it is the type behind it. That is enough, because a value that another domain
+/// refuses is an error and not a loss.
+#[derive(PartialEq, Eq)]
+struct Layout {
+    sql: String,
+    columns: Vec<(Option<u32>, Option<i16>, u32, i32)>,
+}
+
+impl Layout {
+    fn sql(request: &Request) -> String {
+        let columns = request.columns.iter().map(|column| format!(", {}", quote(&column.to)));
+        // A view has no `tableoid`.
+        let columns = columns.collect::<String>();
+        format!(
+            "SELECT tableoid{columns} FROM {}.{}",
+            quote(&request.schema),
+            quote(&request.table)
+        )
+    }
+
+    async fn read(client: &Client, sql: String) -> Result<Layout, tokio_postgres::Error> {
+        let statement = match client.prepare(&sql).await {
+            Ok(statement) => statement,
+            // The name of a type was not found. The transaction began before that type was made,
+            // so this is not the table of then.
+            Err(e) if e.as_db_error().is_none() && !e.is_closed() && !client.is_closed() => {
+                return Ok(Layout { columns: Vec::new(), sql });
+            }
+            Err(e) => return Err(e),
+        };
+        let columns = statement.columns().iter().map(|column| {
+            let kind = column.type_().oid();
+            (column.table_oid(), column.column_id(), kind, column.type_modifier())
+        });
+        Ok(Layout { columns: columns.collect(), sql })
+    }
+
+    fn table(&self) -> Option<u32> {
+        self.columns.first()?.0
+    }
+}
+
 struct Described {
     meta: TableMeta,
+    layout: Layout,
     targets: Vec<Target>,
     quick: bool,
 }
@@ -440,13 +523,26 @@ struct Described {
 /// Reads what the import needs to know about the table, in a transaction of its own.
 async fn describe(client: &Client, request: &Request) -> Result<Described, ImportFail> {
     // Without a search path, Postgres writes the names of types in full.
-    let settings = "BEGIN READ ONLY; SET LOCAL search_path = ''; SET LOCAL lock_timeout = '3s';
-                    SET LOCAL statement_timeout = '30s'";
+    // What is read after the table was locked must be as new as the lock.
+    let settings = "BEGIN READ ONLY ISOLATION LEVEL READ COMMITTED; SET LOCAL search_path = '';
+                    SET LOCAL lock_timeout = '3s'; SET LOCAL statement_timeout = '30s'";
     client.batch_execute(settings).await?;
     let meta = catalog::table_meta(client, &request.schema, &request.table).await?;
     if meta.kind != "table" {
         let message = format!("Rows cannot be imported into a {}.", meta.kind);
         return Err(ImportFail::Refused(message));
+    }
+    for column in &request.columns {
+        let found = edit::find(&meta, &column.to).map_err(ImportFail::Refused)?;
+        if !found.writable {
+            let message = format!("Postgres sets the column {} itself.", column.to);
+            return Err(ImportFail::Refused(message));
+        }
+    }
+    // Nobody can change the columns from here to the end of this transaction.
+    let layout = Layout::read(client, Layout::sql(request)).await?;
+    if layout.table() != Some(meta.oid) {
+        return Err(ImportFail::Refused(CHANGED.into()));
     }
     let shapes = shapes(client, meta.oid).await?;
     // New in Postgres 16.
@@ -456,10 +552,6 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
     client.batch_execute("COMMIT").await?;
     let typed = !matches!(request.format, Format::Csv(_));
     let target = |column: &Mapped| {
-        let found = edit::find(&meta, &column.to)?;
-        if !found.writable {
-            return Err(format!("Postgres sets the column {} itself.", column.to));
-        }
         let shape = shapes.iter().find(|shape| shape.column == column.to);
         let shape = shape.ok_or_else(|| format!("The table has no column {}.", column.to))?;
         if !shape.allowed {
@@ -468,8 +560,8 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
         Ok(Target {
             from: column.from.clone(),
             to: column.to.clone(),
-            type_name: found.type_name.clone(),
-            exact_type: format!("{}{}", shape.schema, found.type_name),
+            type_name: shape.type_name.clone(),
+            exact_type: format!("{}{}", shape.schema, shape.type_name),
             // A CSV file holds JSON and arrays as Postgres writes them.
             json: typed && shape.json,
             list: shape.delimiter.filter(|_| typed),
@@ -481,12 +573,14 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
     };
     let targets = request.columns.iter().map(target).collect::<Result<_, _>>();
     let targets = targets.map_err(ImportFail::Refused)?;
-    Ok(Described { meta, targets, quick })
+    Ok(Described { meta, layout, targets, quick })
 }
 
 /// How the values of a column are written.
 struct Shape {
     column: String,
+    /// The type of the column, with its length or precision.
+    type_name: String,
     /// What must stand before the name of the type, so that no search path can change it.
     schema: &'static str,
     /// Whether this role may insert into the column.
@@ -522,7 +616,8 @@ async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgre
                EXISTS (SELECT FROM pg_catalog.pg_type b
                        WHERE b.typnamespace = 'pg_catalog'::pg_catalog.regnamespace
                          AND pg_catalog.quote_ident(b.typname) =
-                             pg_catalog.rtrim(pg_catalog.format_type(a.atttypid, a.atttypmod), '[]'))
+                             pg_catalog.rtrim(pg_catalog.format_type(a.atttypid, a.atttypmod), '[]')),
+               pg_catalog.format_type(a.atttypid, a.atttypmod)
         FROM step s
         JOIN pg_catalog.pg_attribute a ON a.attrelid = $1 AND a.attnum = s.attnum
         JOIN pg_catalog.pg_type t ON t.oid = s.type
@@ -539,6 +634,7 @@ async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgre
             json: is(&[Type::JSON, Type::JSONB]),
             unlimited: is(&[Type::VARCHAR, Type::NAME, Type::CHAR]).then_some(unlimited),
             schema: if row.get(5) { "pg_catalog." } else { "" },
+            type_name: row.get(6),
         }
     };
     Ok(rows.iter().map(shape).collect())
