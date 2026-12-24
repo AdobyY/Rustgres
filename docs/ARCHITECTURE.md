@@ -32,7 +32,8 @@ place that opens one.
   and does not see a tab's uncommitted changes.
 - Each import has its own, an `Import` in `pg/import.rs`. `pg/imports.rs` finds it
   by its id, and undoes it when nothing has used it for 10 minutes, or when its
-  saved connection was changed or deleted.
+  saved connection is deleted. If the connection was changed, the next request
+  undoes it.
 
 **Running a query.** `Session::run` splits the script and runs one statement at
 a time. A plain query becomes a scrollable server cursor inside a transaction,

@@ -118,8 +118,10 @@ primary key or unique constraint, and either updates the row or leaves it.
   drops the time of day for `date`, the offset for `timestamp` and the smaller
   units for `interval year` and the like, and rounds what a `real` cannot hold.
 - A text that is too long for `varchar(n)`, `name` or `"char"` is an invalid
-  value, also in an array, even where Postgres would cut it without an error. In
-  the fields of a composite type Postgres does that too, and it is not detected.
+  value, also in an array, even where Postgres would cut it without an error.
+  Postgres also cuts such texts deeper inside a value, and there it is not
+  detected: in the fields of a composite type, in an array whose elements are a
+  domain over an array, and in a range over `name`.
 - An invalid row stops the import, unless the user chose to skip such rows. The
   result then lists the first 1,000, with their total.
 - A constraint that fails always stops the import.
@@ -140,8 +142,9 @@ primary key or unique constraint, and either updates the row or leaves it.
   reason to stop.
 - An import that is idle for 10 minutes is undone. One that is being written
   finishes when the browser leaves, because the user has confirmed it.
-- An import is undone when its saved connection is deleted, or changed in
-  anything but its name and colour.
+- An import is undone at once when its saved connection is deleted. When the
+  connection is changed in anything but its name and colour, the next request of
+  the import undoes it, and nothing is written.
 - When the connection is lost while Postgres saves the rows, nobody can know how
   it ended. The answer says so, however often one asks.
 - A role without the right to create temporary tables, to use the schema of a
