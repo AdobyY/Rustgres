@@ -13,17 +13,17 @@ Blocked. Each pull request updates its own row.
 
 | Task | Priority | Branch | PR | Status | Depends on | Tests |
 |---|---|---|---|---|---|---|
-| Audit, roadmap and architecture | High | `docs/roadmap-and-audit` | [#5](https://github.com/ricardojvsoares/Rustgres/pull/5) | PR opened | | None needed |
-| Finish or undo work when the browser leaves | Critical | `fix/abandoned-transactions` | [#6](https://github.com/ricardojvsoares/Rustgres/pull/6) | PR opened | | Server |
-| Cancel between the statements of a script | High | `fix/cancel-between-statements` | [#7](https://github.com/ricardojvsoares/Rustgres/pull/7) | PR opened | Previous row | Server |
-| Upgrade stored data one version at a time | High | `fix/store-upgrade-steps` | [#8](https://github.com/ricardojvsoares/Rustgres/pull/8) | PR opened | | Server |
-| Copy staged NULLs and large selections correctly | High | `fix/grid-copy` | [#9](https://github.com/ricardojvsoares/Rustgres/pull/9) | PR opened | | Unit, browser |
+| Audit, roadmap and architecture | High | `docs/roadmap-and-audit` | [#5](https://github.com/ricardojvsoares/Rustgres/pull/5) | Merged | | None needed |
+| Finish or undo work when the browser leaves | Critical | `fix/abandoned-transactions` | [#6](https://github.com/ricardojvsoares/Rustgres/pull/6) | Merged | | Server |
+| Cancel between the statements of a script | High | `fix/cancel-between-statements` | [#7](https://github.com/ricardojvsoares/Rustgres/pull/7) | Merged | Previous row | Server |
+| Upgrade stored data one version at a time | High | `fix/store-upgrade-steps` | [#8](https://github.com/ricardojvsoares/Rustgres/pull/8) | Merged | | Server |
+| Copy staged NULLs and large selections correctly | High | `fix/grid-copy` | [#9](https://github.com/ricardojvsoares/Rustgres/pull/9) | Merged | | Unit, browser |
 
 ## Phase 1: everyday use
 
 | Feature | Priority | Branches | PR | Status | Depends on | Remaining |
 |---|---|---|---|---|---|---|
-| 1.1 Import CSV, JSON and JSONL | Critical | `feature/import-csv-json-1-parser` to `-5-new-table` | | Planned | | All |
+| 1.1 [Import CSV, JSON and JSONL](superpowers/specs/2026-12-23-import-design.md) | Critical | `feature/import-csv-json-1-parser` to `-5-new-table` | [#11](https://github.com/ricardojvsoares/Rustgres/pull/11) | In progress | | Server, strategies, screen, new table |
 | 1.2 Data grid: paste, fill, undo and redo, columns, value editors | Critical | `refactor/grid-modules`, then `feature/data-grid-…` | | Planned | Grid copy fix | Design, all |
 | 1.3 SSH tunnels | High | `feature/ssh-tunnels-…` | | Planned | Stored data fix | Design, all |
 | 1.4 More export formats | Medium | `feature/export-formats-…` | | Planned | | Design, all |

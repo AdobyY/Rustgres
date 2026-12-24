@@ -1,6 +1,7 @@
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod import;
 pub mod pg;
 pub mod sql;
 pub mod store;
@@ -20,7 +21,7 @@ impl AppState {
     /// Must be called inside a Tokio runtime.
     pub fn new(config: config::Config, store: store::Store) -> AppState {
         AppState {
-            auth: Arc::new(http::auth::Auth::new(&config)),
+            auth: Arc::new(http::auth::Auth::new(&config, store.cipher())),
             sessions: Arc::new(pg::registry::Registry::new(Default::default())),
             catalogs: Arc::new(pg::catalog::Catalogs::new()),
             config: Arc::new(config),

@@ -1,0 +1,147 @@
+# Importing CSV, JSON and JSONL
+
+Date: 2026-12-23
+Status: approved 2026-12-23
+
+## Intent
+
+Rustgres can export rows but not take them in. People should be able to bring a
+file into a table, see beforehand what will happen, and trust that a failed
+import changes nothing.
+
+**Goals.** Files of any size with bounded memory. Every type that Postgres has.
+Errors that name the line. No silent loss: nothing is cut short, guessed or
+skipped without being said.
+
+**Non-goals.** Excel files, compressed files, files on the server or at a web
+address, transforming values, and scheduled imports.
+
+## Screen
+
+An import is a tab of its own, loaded when it is first opened. It opens from the
+menu of a table or schema, from the command palette, or when a file is dropped
+on a table tab. Everything is visible at once:
+
+- the file, its format, encoding and options;
+- the target, and what happens to rows that are there already;
+- which column of the file goes to which column of the table, or nowhere;
+- the first 100 rows, with a warning on each cell that does not fit.
+
+"Import" first shows the SQL. Replacing the contents of a table also asks for a
+confirmation that names the table.
+
+## Reading a file
+
+The browser reads the file in parts, decodes them to UTF-8 and sends them in
+order, at most 8 MB at a time. Decoding is strict: bytes that do not fit the
+chosen encoding stop the import, because replacement characters would be a
+silent loss. The server never holds more than one part.
+
+### CSV
+
+| Option | Default | Meaning |
+|---|---|---|
+| Delimiter | `,` | One ASCII character. The preview suggests one from the first line |
+| Quote | `"` | One ASCII character, or none |
+| Escape | the quote | Inside quotes, makes the next quote or escape ordinary |
+| Header | yes | The first row holds names |
+| NULL text | empty | A field that equals it and has no quotes is NULL |
+
+- Lines end with LF, CRLF or CR. A byte order mark is ignored.
+- A quote opens a quoted field only at the start of the field. Elsewhere in an
+  unquoted field it is ordinary.
+- Text between a closing quote and the next delimiter stops the import.
+- An empty line is a row when the file has one column, because that is how a
+  NULL is exported. Otherwise it is skipped, as are empty lines before the names.
+- A row with more or fewer values than the first one is an invalid row.
+- Names are trimmed. A missing name becomes `column_3`, and a repeated name gets
+  a number, so that each name is unique.
+
+### JSON and JSONL
+
+- A JSON file holds a list of objects. A JSONL file holds one object per line,
+  and empty lines are skipped.
+- The columns are the names in the order in which they first appear.
+- A name that an object lacks is NULL. A name that appears twice in one object
+  makes the row invalid.
+- Numbers keep every digit. Objects and lists keep their text.
+- A list becomes an array when the target column is one.
+- A line of JSONL that is not an object is an invalid row. A mistake in a JSON
+  file stops the import, because the end of the row is unknown.
+
+### Limits
+
+A row may have 1,600 columns, as in Postgres, and 16 MB. A forgotten quote
+therefore ends with a message and not with a full memory. The names in a JSON
+file may take 1 MB together, because they are remembered.
+
+### Suggested types
+
+From the rows of the preview: `boolean`, `bigint`, `numeric`, `date`,
+`timestamp`, `timestamptz`, `uuid`, `jsonb`, or else `text`. A type is suggested
+only when every value fits and keeps its meaning. A number with leading zeros is
+therefore text. A JSON string is never taken for a number or a boolean.
+
+## Writing to the table
+
+| Route | Purpose |
+|---|---|
+| `POST /api/connections/{id}/imports/preview` | Reads the first part of a file. Returns names, suggested types, rows and warnings |
+| `POST /api/connections/{id}/imports` | Checks the target, the columns and the strategy. Returns an id and the SQL |
+| `PUT /api/imports/{import}/chunks/{n}` | Takes the next part. Returns how many rows were read |
+| `POST /api/imports/{import}/finish` | Writes to the table. Returns the counts and the invalid rows |
+| `DELETE /api/imports/{import}` | Cancels, and undoes everything |
+
+An import has its own connection, so tabs stay usable, and one transaction:
+
+1. The rows go through `COPY` into a temporary table with a line number and one
+   text column for each chosen column.
+2. Every value is checked against the full type of its column, including its
+   length and precision. An explicit cast would cut a long text short without a
+   word, so nothing is cast before it was checked. Postgres 16 and later check
+   with `pg_input_is_valid`. Postgres 15, and types that do not support it, use a
+   temporary function that catches the error.
+3. One `INSERT … SELECT` moves the rows. It is the SQL that was shown.
+
+**Append** inserts. **Replace** first runs `DELETE` in the same transaction, so
+that foreign keys and triggers apply. **Upsert** uses `ON CONFLICT` on a chosen
+primary key or unique constraint, and either updates the row or leaves it.
+
+- An invalid row stops the import, unless the user chose to skip such rows. The
+  result then lists the first 1,000, with their total.
+- A constraint that fails always stops the import.
+- The same key twice in one file is an error, because the result would depend on
+  the order.
+- Names in later rows that the preview did not show are not imported. The result
+  lists them.
+- Columns that Postgres always fills in are not offered. Views, foreign tables
+  and read-only connections are refused.
+- An import that is idle for 10 minutes is undone. One that is being written
+  finishes when the browser leaves, because the user has confirmed it.
+- A role without the right to create temporary tables gets a message that says
+  so.
+
+## Approaches considered
+
+- **`COPY` straight into the table** is the fastest, but stops at the first bad
+  value, cannot upsert, and cannot say which rows were wrong. It stays an option
+  if measurements show that writing twice is too slow.
+- **One `INSERT` for each row** can report each error, but is many times slower.
+- **A temporary table** was chosen: one path for every strategy, and all errors
+  at once. The cost is writing the data twice.
+
+## Steps
+
+1. **Parsers.** `server/src/import/`: reading rows from parts, and suggesting
+   types. Nothing uses them yet.
+2. **Server.** The routes, the temporary table, append, cancel, idle clean-up.
+3. **Strategies.** Replace, upsert, skipping and listing invalid rows.
+4. **Screen.** Importing into an existing table.
+5. **New table.** Creating the table from the suggested types.
+
+## Done when
+
+Each rule above has a test, on Postgres 15 and 19 where it reaches a database,
+with arrays, `jsonb`, enums, domains, `bytea`, ranges and NULL among the types.
+Importing 1 GB keeps the server under its 60 MB limit. Exporting is unchanged,
+and what it writes can be imported again without a difference.
