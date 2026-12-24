@@ -78,7 +78,8 @@ what Postgres said, as received.
 - A saved password goes only to the host and port it was saved for.
 - Work that must finish cannot live only in a request handler, because the
   handler is dropped when the browser disconnects.
-- Screens that most people do not open every day are loaded on demand.
+- Screens that most people do not open every day are loaded on demand, through
+  `load` in `lib/load.ts`, so that a failed download is explained.
   `scripts/budgets.mjs` fails when the first load, image or memory grows past
   its limit.
 

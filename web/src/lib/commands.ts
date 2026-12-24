@@ -133,7 +133,7 @@ export const shortcutText = (shortcut: string) =>
 
 /** Runs the command for a key that works anywhere on the page. */
 export function handleShortcut(event: KeyboardEvent) {
-  if (app.question || app.settings || saved.draft || !app.loggedIn) return;
+  if (app.question || saved.draft || !app.loggedIn) return;
   const control = event.ctrlKey || event.metaKey;
   if (control === event.altKey) return;
   // With Alt, some layouts and systems type another character, so go by the key itself.
@@ -143,6 +143,8 @@ export function handleShortcut(event: KeyboardEvent) {
   if (!command) return;
   event.preventDefault();
   event.stopPropagation();
+  // Settings may still be on their way. Until they are closed, no key acts on the page behind them.
+  if (app.settings) return;
   if (app.palette) app.palette = null;
   if (command.enabled()) command.run();
 }
