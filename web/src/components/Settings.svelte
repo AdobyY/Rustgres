@@ -4,7 +4,7 @@
   import { closing } from "../lib/dialog";
   import type { IconName } from "../lib/icons";
   import { resetLayout } from "../lib/layout.svelte";
-  import { DEFAULTS, FONT_SIZES, isValid, NULL_LENGTH, type Preferences } from "../lib/options";
+  import { DEFAULTS, FONT_SIZES, isValid, NULL_LENGTH, SEPARATOR_LENGTH, type Preferences } from "../lib/options";
   import { prefer, preferences } from "../lib/preferences.svelte";
   import Icon from "./Icon.svelte";
   import Tabs from "./Tabs.svelte";
@@ -27,7 +27,7 @@
 
   /** The choices on each page, for its button that restores them. */
   const ON_PAGE: Partial<Record<Category, (keyof Preferences)[]>> = {
-    general: ["density", "startup"],
+    general: ["density", "startup", "tableGrouping", "tableSeparator"],
     editor: ["fontSize", "font", "tabSize", "wrap", "autocomplete", "keywordCase"],
     execution: ["rowLimit", "timeout", "autocommit", "confirmRisky"],
     results: ["pageSize", "nullText", "booleans", "groupDigits"],
@@ -147,6 +147,20 @@
           {@render radios("Theme", "theme", app.theme, [["light", "Light"], ["dark", "Dark"], ["system", "Same as the system"]], (value) => setTheme(value as Theme))}
           {@render radios("Density", "density", preferences.density, [["comfortable", "Comfortable"], ["compact", "Compact"]], (value) => set("density", value))}
           {@render choice("startup", "When Rustgres opens", [["restore", "Show the tabs as they were"], ["new", "Also open a new query"], ["connections", "Show the connections"]], "Tabs are always kept, whatever you choose.")}
+          {@render choice("tableGrouping", "Group tables by name", [["none", "Do not group"], ["first", "First separator"], ["all", "Every separator"]], "Organise tables into folders within each schema, without renaming them.")}
+          {#if preferences.tableGrouping !== "none"}
+            <div class="row">
+              <div>
+                <label for="{uid}-tableSeparator">Table name separator</label>
+                <p id="{uid}-tableSeparator-help" class={invalid.tableSeparator ? "error" : "muted"}>
+                  {invalid.tableSeparator ? `Enter 1 to ${SEPARATOR_LENGTH} characters.` : "For example, _ groups sales_orders and sales_customers under sales."}
+                </p>
+              </div>
+              <input id="{uid}-tableSeparator" value={preferences.tableSeparator}
+                aria-invalid={!!invalid.tableSeparator} aria-describedby="{uid}-tableSeparator-help"
+                oninput={(event) => set("tableSeparator", event.currentTarget.value)} />
+            </div>
+          {/if}
           <div class="row">
             <div><strong>Panels</strong><p class="muted">Widths, heights and what is hidden are remembered for you.</p></div>
             <button onclick={resetLayout}>Reset panels</button>
