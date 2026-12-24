@@ -1,8 +1,12 @@
+import type { TableGrouping } from "./table-groups";
+
 /** What the user can choose in Settings. The theme and the panels are kept apart. */
 export interface Preferences {
   density: "comfortable" | "compact";
   /** What is shown after logging in: the tabs as they were, also a new one, or the connections. */
   startup: "restore" | "new" | "connections";
+  tableGrouping: TableGrouping;
+  tableSeparator: string;
 
   fontSize: number;
   font: "jetbrains" | "system";
@@ -32,6 +36,8 @@ export interface Preferences {
 export const DEFAULTS: Preferences = {
   density: "comfortable",
   startup: "restore",
+  tableGrouping: "none",
+  tableSeparator: "_",
   fontSize: 13,
   font: "jetbrains",
   tabSize: 2,
@@ -56,10 +62,13 @@ const yesOrNo = oneOf(true, false);
 
 export const FONT_SIZES = { least: 10, most: 24 };
 export const NULL_LENGTH = 20;
+export const SEPARATOR_LENGTH = 8;
 
 const VALID: Record<keyof Preferences, (value: unknown) => boolean> = {
   density: oneOf("comfortable", "compact"),
   startup: oneOf("restore", "new", "connections"),
+  tableGrouping: oneOf("none", "first", "all"),
+  tableSeparator: (value) => typeof value === "string" && value.trim() !== "" && value.length <= SEPARATOR_LENGTH,
   fontSize: whole(FONT_SIZES.least, FONT_SIZES.most),
   font: oneOf("jetbrains", "system"),
   tabSize: oneOf(2, 4, 8),

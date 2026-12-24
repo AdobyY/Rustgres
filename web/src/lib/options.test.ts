@@ -19,3 +19,8 @@ test("values that make no sense are ignored", () => {
   });
   expect(readPreferences(text)).toEqual(DEFAULTS);
 });
+
+test("table grouping settings survive reload and reject invalid values", () => {
+  expect(readPreferences('{"tableGrouping":"all","tableSeparator":"__"}')).toEqual({ ...DEFAULTS, tableGrouping: "all", tableSeparator: "__" });
+  expect(readPreferences('{"tableGrouping":"unknown","tableSeparator":""}')).toEqual(DEFAULTS);
+});

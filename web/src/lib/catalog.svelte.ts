@@ -1,5 +1,7 @@
 import type { Known } from "./completion";
 import { api, ApiFail, errorText } from "./api";
+import { preferences } from "./preferences.svelte";
+import { groupTables, type TableGroupNode } from "./table-groups";
 
 export interface CatalogObject {
   oid: number;
@@ -18,7 +20,7 @@ export interface TreeRow {
   key: string;
   depth: number;
   label: string;
-  kind: "schema" | "group" | "object" | "message";
+  kind: "schema" | "group" | "prefix" | "object" | "message";
   /** `undefined` when there is nothing inside. */
   open?: boolean;
   object?: CatalogObject;
@@ -278,12 +280,12 @@ class Catalog {
       objects.filter((object) => object.parent !== undefined && ids.has(object.parent)),
       (object) => object.parent!,
     );
-    const add = (object: CatalogObject, depth: number) => {
+    const add = (object: CatalogObject, depth: number, label = object.name) => {
       const inside = object.kind === "table" ? partitions.get(object.oid) : undefined;
       const key = objectKey(object);
       const open = inside && this.open.has(key);
       const note = object.arguments === undefined ? undefined : `(${object.arguments})`;
-      rows.push({ key, depth, label: object.name, kind: "object", object, schema, open, note, ...this.state(key, object.estimate) });
+      rows.push({ key, depth, label, kind: "object", object, schema, open, note, ...this.state(key, object.estimate) });
       if (open) for (const partition of inside) add(partition, depth + 1);
     };
     for (const [group, kinds] of GROUPS) {
@@ -295,7 +297,23 @@ class Catalog {
       const open = this.open.has(key);
       const count = members.length.toLocaleString("en");
       rows.push({ key, depth: 1, label: group, kind: "group", schema, open, count });
-      if (open) for (const object of members) add(object, 2);
+      if (!open) continue;
+      if (group !== "Tables" || preferences.tableGrouping === "none") {
+        for (const object of members) add(object, 2);
+        continue;
+      }
+      const addGrouped = (nodes: TableGroupNode<CatalogObject>[], depth: number) => {
+        for (const node of nodes) {
+          if (node.kind === "table") add(node.table, depth, node.label);
+          else {
+            const key = `p:${encodeURIComponent(JSON.stringify([schema, preferences.tableSeparator, ...node.path]))}`;
+            const open = this.open.has(key);
+            rows.push({ key, depth, label: node.label, kind: "prefix", schema, open, count: node.count.toLocaleString("en") });
+            if (open) addGrouped(node.children, depth + 1);
+          }
+        }
+      };
+      addGrouped(groupTables(members, preferences.tableSeparator, preferences.tableGrouping), 2);
     }
   }
 
